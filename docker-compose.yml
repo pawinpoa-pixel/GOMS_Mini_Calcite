@@ -1,0 +1,26 @@
+# Local services for development. For now only PostgreSQL (used by the Postgres adapter);
+# the coordinator and workers are added in a later stage.
+#
+#   docker compose up -d postgres       start it
+#   scripts/load_postgres.sh 0.01        load TPC-H data
+#
+# The credentials below are for a local throwaway database only.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: minicalcite
+      POSTGRES_PASSWORD: minicalcite
+      POSTGRES_DB: tpch
+    ports:
+      - "5433:5432" # host port 5433, so it never clashes with a local PostgreSQL on 5432
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U minicalcite -d tpch"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  pgdata:
