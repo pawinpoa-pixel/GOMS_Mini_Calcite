@@ -19,6 +19,9 @@ edition = "2024"
 # Shared third-party dependency versions are declared here as each stage needs them,
 # and crates refer to them with `dep = { workspace = true }`.
 [workspace.dependencies]
+# Arrow optional features (csv, ipc, ...) are enabled per crate, only where they are used.
+arrow = { version = "60", default-features = false }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

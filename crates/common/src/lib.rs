@@ -20,3 +20,5 @@ pub mod physical;
 pub mod traits;
 pub use physical::{AggregateMode, PhysicalPlan};
 pub use traits::{Collation, Convention, Distribution, TraitSet};
+
+pub mod arrow_conv;
