@@ -1,0 +1,22 @@
+---
+source: crates/sql/tests/tpch_plans.rs
+expression: "describe(&plan(\"q3\"))"
+---
+Output columns:
+  lineitem.l_orderkey: BIGINT
+  revenue: DOUBLE
+  orders.o_orderdate: DATE
+  orders.o_shippriority: BIGINT
+
+Plan:
+Limit(fetch=[10])
+  Sort(keys=[$1 DESC, $2 ASC])
+    Project(l_orderkey=[$0], revenue=[$3], o_orderdate=[$1], o_shippriority=[$2])
+      Aggregate(group=[$0, $1, $2], revenue=[SUM($3)])
+        Project(l_orderkey=[$17], o_orderdate=[$12], o_shippriority=[$15], $f3=[$22 * (1.0 - $23)])
+          Filter(condition=[$6 = 'BUILDING' AND $12 < DATE '1995-03-15' AND $27 > DATE '1995-03-15'])
+            Join(condition=[$17 = $8])
+              Join(condition=[$0 = $9])
+                Scan(table=[customer])
+                Scan(table=[orders])
+              Scan(table=[lineitem])

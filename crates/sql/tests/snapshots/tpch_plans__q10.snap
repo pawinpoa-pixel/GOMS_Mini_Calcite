@@ -1,0 +1,28 @@
+---
+source: crates/sql/tests/tpch_plans.rs
+expression: "describe(&plan(\"q10\"))"
+---
+Output columns:
+  customer.c_custkey: BIGINT
+  customer.c_name: VARCHAR
+  revenue: DOUBLE
+  customer.c_acctbal: DOUBLE
+  nation.n_name: VARCHAR
+  customer.c_address: VARCHAR
+  customer.c_phone: VARCHAR
+  customer.c_comment: VARCHAR
+
+Plan:
+Limit(fetch=[20])
+  Sort(keys=[$2 DESC])
+    Project(c_custkey=[$0], c_name=[$1], revenue=[$7], c_acctbal=[$2], n_name=[$4], c_address=[$5], c_phone=[$3], c_comment=[$6])
+      Aggregate(group=[$0, $1, $2, $3, $4, $5, $6], revenue=[SUM($7)])
+        Project(c_custkey=[$0], c_name=[$1], c_acctbal=[$5], c_phone=[$4], n_name=[$34], c_address=[$2], c_comment=[$7], $f7=[$22 * (1.0 - $23)])
+          Filter(condition=[$12 >= DATE '1993-10-01' AND $12 < DATE '1994-01-01' AND $25 = 'R'])
+            Join(condition=[$3 = $33])
+              Join(condition=[$17 = $8])
+                Join(condition=[$0 = $9])
+                  Scan(table=[customer])
+                  Scan(table=[orders])
+                Scan(table=[lineitem])
+              Scan(table=[nation])

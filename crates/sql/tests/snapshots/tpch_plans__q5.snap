@@ -1,0 +1,24 @@
+---
+source: crates/sql/tests/tpch_plans.rs
+expression: "describe(&plan(\"q5\"))"
+---
+Output columns:
+  nation.n_name: VARCHAR
+  revenue: DOUBLE
+
+Plan:
+Sort(keys=[$1 DESC])
+  Aggregate(group=[$0], revenue=[SUM($1)])
+    Project(n_name=[$41], $f1=[$22 * (1.0 - $23)])
+      Filter(condition=[$45 = 'ASIA' AND $12 >= DATE '1994-01-01' AND $12 < DATE '1995-01-01'])
+        Join(condition=[$42 = $44])
+          Join(condition=[$36 = $40])
+            Join(condition=[$19 = $33 AND $3 = $36])
+              Join(condition=[$17 = $8])
+                Join(condition=[$0 = $9])
+                  Scan(table=[customer])
+                  Scan(table=[orders])
+                Scan(table=[lineitem])
+              Scan(table=[supplier])
+            Scan(table=[nation])
+          Scan(table=[region])

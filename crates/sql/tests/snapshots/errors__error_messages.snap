@@ -1,0 +1,111 @@
+---
+source: crates/sql/tests/errors.rs
+expression: text
+---
+# syntax error
+SELEC * FROM lineitem
+=> syntax error: sql parser error: Expected: an SQL statement, found: SELEC at Line: 1, Column: 1
+
+# not a query
+INSERT INTO region VALUES (1, 'x', 'y')
+=> not supported: only SELECT queries can be run, not: INSERT INTO region VALUES (1, 'x', 'y')
+
+# two statements
+SELECT * FROM region; SELECT * FROM nation
+=> not supported: expected exactly one statement, found 2
+
+# unknown table
+SELECT * FROM lineitems
+=> table 'lineitems' not found
+
+# unknown column
+SELECT l_quantityy FROM lineitem
+=> column 'l_quantityy' not found
+
+# ambiguous column
+SELECT n_name FROM nation JOIN nation n2 ON nation.n_nationkey = n2.n_nationkey
+=> column 'n_name' is ambiguous: it could be nation.n_name or n2.n_name
+
+# date compared with string
+SELECT * FROM lineitem WHERE l_shipdate < '1995-01-01'
+=> type error: cannot compare DATE with VARCHAR using <; write dates as DATE 'YYYY-MM-DD'
+
+# arithmetic on text
+SELECT l_quantity + l_comment FROM lineitem
+=> type error: + needs numbers on both sides, got DOUBLE and VARCHAR
+
+# WHERE not a condition
+SELECT * FROM lineitem WHERE l_quantity
+=> type error: WHERE must be a true/false condition, but `l_quantity` is DOUBLE
+
+# ON not a condition
+SELECT * FROM region JOIN nation ON r_name
+=> type error: JOIN ... ON must be a true/false condition, but `r_name` is VARCHAR
+
+# SUM of text
+SELECT sum(l_comment) FROM lineitem
+=> type error: SUM needs a number, got VARCHAR
+
+# impossible date
+SELECT * FROM orders WHERE o_orderdate = DATE '1995-02-30'
+=> type error: invalid date '1995-02-30'; expected a real date as 'YYYY-MM-DD'
+
+# column missing from GROUP BY
+SELECT l_returnflag, l_linestatus, sum(l_quantity) FROM lineitem GROUP BY l_returnflag
+=> invalid query: column l_linestatus must appear in GROUP BY or be used in an aggregate function
+
+# aggregate in WHERE
+SELECT * FROM lineitem WHERE sum(l_quantity) > 10
+=> invalid query: aggregate function sum is not allowed here
+
+# star with aggregate
+SELECT *, count(*) FROM region
+=> not supported: SELECT * together with GROUP BY or aggregate functions
+
+# ORDER BY column not selected
+SELECT l_orderkey FROM lineitem ORDER BY l_quantity
+=> invalid query: ORDER BY l_quantity: only columns of the SELECT list can be sorted by; add it to SELECT
+
+# ORDER BY expression
+SELECT l_orderkey FROM lineitem ORDER BY l_orderkey + 1
+=> not supported: ORDER BY an expression (l_orderkey + 1); give it an alias in SELECT and order by the alias
+
+# ORDER BY position
+SELECT * FROM region ORDER BY 9
+=> invalid query: ORDER BY position 9 is out of range: the SELECT list has 3 columns
+
+# OFFSET
+SELECT * FROM region LIMIT 5 OFFSET 2
+=> not supported: OFFSET
+
+# INTERVAL
+SELECT * FROM lineitem WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY
+=> not supported: INTERVAL; write the resulting date as a literal, e.g. DATE '1998-09-02'
+
+# subquery
+SELECT * FROM orders WHERE EXISTS (SELECT * FROM customer)
+=> not supported: subqueries
+
+# outer join
+SELECT * FROM customer LEFT JOIN orders ON c_custkey = o_custkey
+=> not supported: LEFT joins; only inner JOIN ... ON is supported
+
+# comma join
+SELECT * FROM customer, orders WHERE c_custkey = o_custkey
+=> not supported: comma-separated tables in FROM; write `a JOIN b ON <condition>` instead
+
+# HAVING
+SELECT l_returnflag, count(*) FROM lineitem GROUP BY l_returnflag HAVING count(*) > 1
+=> not supported: HAVING
+
+# DISTINCT
+SELECT DISTINCT l_returnflag FROM lineitem
+=> not supported: SELECT DISTINCT; use GROUP BY
+
+# window function
+SELECT r_name, sum(r_regionkey) OVER () FROM region
+=> not supported: window functions (SUM ... OVER)
+
+# COUNT DISTINCT
+SELECT count(DISTINCT l_orderkey) FROM lineitem
+=> not supported: COUNT(DISTINCT ...)
