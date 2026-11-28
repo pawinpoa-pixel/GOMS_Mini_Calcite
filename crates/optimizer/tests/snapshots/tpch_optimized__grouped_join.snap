@@ -1,0 +1,10 @@
+---
+source: crates/optimizer/tests/tpch_optimized.rs
+expression: result.plan.explain()
+---
+Aggregate(group=[$2], suppliers=[COUNT(*)])
+  Join(condition=[$0 = $1])
+    Scan(table=[supplier], columns=[s_nationkey])
+    Project(n_nationkey=[$0], n_name=[$1])
+      Filter(condition=[$2 = 2])
+        Scan(table=[nation], columns=[n_nationkey, n_name, n_regionkey])

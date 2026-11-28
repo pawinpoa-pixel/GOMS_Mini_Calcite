@@ -1,0 +1,14 @@
+---
+source: crates/optimizer/tests/rules.rs
+expression: "rewrite(FilterAggregateTranspose, &plan)"
+---
+Before:
+Filter(condition=[$0 = 'R' AND $2 > 100.0])
+  Aggregate(group=[$8, $9], sum_qty=[SUM($4)])
+    Scan(table=[lineitem], columns=[l_orderkey, l_partkey, l_suppkey, l_linenumber, l_quantity, l_extendedprice, l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate, l_commitdate, l_receiptdate, l_shipinstruct, l_shipmode, l_comment])
+
+After (1 rewrite):
+Filter(condition=[$2 > 100.0])
+  Aggregate(group=[$8, $9], sum_qty=[SUM($4)])
+    Filter(condition=[$8 = 'R'])
+      Scan(table=[lineitem], columns=[l_orderkey, l_partkey, l_suppkey, l_linenumber, l_quantity, l_extendedprice, l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate, l_commitdate, l_receiptdate, l_shipinstruct, l_shipmode, l_comment])

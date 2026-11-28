@@ -518,9 +518,20 @@ mod tests {
     use super::*;
     use crate::provider::TpchSchemas;
 
+    /// The plan's EXPLAIN text, with each Scan's column list left out to keep the
+    /// expected trees short (the TPC-H snapshots show the columns).
     fn explain(sql: &str) -> String {
         match plan_sql(sql, &TpchSchemas) {
-            Ok(statement) => statement.plan().explain(),
+            Ok(statement) => statement
+                .plan()
+                .explain()
+                .lines()
+                .map(|line| match line.find(", columns=[") {
+                    Some(at) => format!("{})", &line[..at]),
+                    None => line.to_string(),
+                })
+                .map(|line| line + "\n")
+                .collect(),
             Err(e) => panic!("{sql}\n{e}"),
         }
     }

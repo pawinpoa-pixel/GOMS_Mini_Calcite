@@ -13,3 +13,6 @@ pub use parquet_table::ParquetTable;
 pub mod catalog;
 pub mod tpch;
 pub use catalog::{Catalog, Format};
+
+pub mod mem_table;
+pub use mem_table::MemTable;

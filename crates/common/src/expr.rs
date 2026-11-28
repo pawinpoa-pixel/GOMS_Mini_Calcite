@@ -147,6 +147,28 @@ impl Expr {
         }
     }
 
+    /// The parts of an AND chain: `a AND (b AND c)` gives `[a, b, c]`. Any other expression
+    /// gives itself.
+    pub fn conjuncts(&self) -> Vec<&Expr> {
+        match self {
+            Expr::BinaryOp {
+                op: BinaryOp::And,
+                left,
+                right,
+            } => {
+                let mut parts = left.conjuncts();
+                parts.extend(right.conjuncts());
+                parts
+            }
+            other => vec![other],
+        }
+    }
+
+    /// The AND of `parts`, left to right, or `None` if there are none.
+    pub fn conjunction(parts: impl IntoIterator<Item = Expr>) -> Option<Expr> {
+        parts.into_iter().reduce(Expr::and)
+    }
+
     /// The type this expression produces when evaluated over rows of `input`.
     ///
     /// Comparisons and boolean operators produce `Boolean`. Arithmetic needs numeric operands
@@ -349,6 +371,19 @@ mod tests {
             Field::qualified("lineitem", "l_shipdate", DataType::Date32),
             Field::qualified("lineitem", "l_orderkey", DataType::Int64),
         ])
+    }
+
+    #[test]
+    fn conjuncts_flatten_and_chains() {
+        let (a, b, c) = (Expr::col(0), Expr::col(1), Expr::col(2));
+        let nested = Expr::and(a.clone(), Expr::and(b.clone(), c.clone()));
+        assert_eq!(nested.conjuncts(), [&a, &b, &c]);
+        let or = Expr::binary(Or, a.clone(), b.clone());
+        assert_eq!(or.conjuncts(), [&or]);
+        let rebuilt = Expr::conjunction([a.clone(), b.clone(), c.clone()]).unwrap();
+        assert_eq!(rebuilt.to_string(), "$0 AND $1 AND $2");
+        assert_eq!(Expr::conjunction([a.clone()]), Some(a));
+        assert_eq!(Expr::conjunction([]), None);
     }
 
     #[test]

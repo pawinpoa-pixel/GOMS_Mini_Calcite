@@ -5,3 +5,9 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+adapters = { path = "../crates/adapters" }
+arrow = { workspace = true, features = ["csv"] }
+common = { path = "../crates/common" }
+exec = { path = "../crates/exec" }
+optimizer = { path = "../crates/optimizer" }
+sql = { path = "../crates/sql" }

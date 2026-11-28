@@ -1,0 +1,43 @@
+---
+source: crates/optimizer/tests/tpch_optimized.rs
+expression: "optimized(\"q3\")"
+---
+Rules fired:
+simplify and push filters: FilterIntoJoin x2
+prune columns: ProjectJoinTranspose x2, ProjectFilterTranspose x3, ProjectScan x3, ProjectRemove x4
+sort and limit: SortProjectTranspose x1, LimitProjectTranspose x1
+
+Optimized logical plan:
+Project(l_orderkey=[$0], revenue=[$3], o_orderdate=[$1], o_shippriority=[$2])
+  Limit(fetch=[10])
+    Sort(keys=[$3 DESC, $1 ASC])
+      Aggregate(group=[$0, $1, $2], revenue=[SUM($3)])
+        Project(l_orderkey=[$3], o_orderdate=[$1], o_shippriority=[$2], $f3=[$4 * (1.0 - $5)])
+          Join(condition=[$3 = $0])
+            Project(o_orderkey=[$1], o_orderdate=[$3], o_shippriority=[$4])
+              Join(condition=[$0 = $2])
+                Project(c_custkey=[$0])
+                  Filter(condition=[$1 = 'BUILDING'])
+                    Scan(table=[customer], columns=[c_custkey, c_mktsegment])
+                Filter(condition=[$2 < DATE '1995-03-15'])
+                  Scan(table=[orders], columns=[o_orderkey, o_custkey, o_orderdate, o_shippriority])
+            Project(l_orderkey=[$0], l_extendedprice=[$1], l_discount=[$2])
+              Filter(condition=[$3 > DATE '1995-03-15'])
+                Scan(table=[lineitem], columns=[l_orderkey, l_extendedprice, l_discount, l_shipdate])
+
+Physical plan:
+Project(l_orderkey=[$0], revenue=[$3], o_orderdate=[$1], o_shippriority=[$2])
+  TopN(keys=[$3 DESC, $1 ASC], fetch=[10])
+    HashAggregate(group=[$0, $1, $2], revenue=[SUM($3)])
+      Project(l_orderkey=[$3], o_orderdate=[$1], o_shippriority=[$2], $f3=[$4 * (1.0 - $5)])
+        HashJoin(keys=[$0 = $3])
+          Project(o_orderkey=[$1], o_orderdate=[$3], o_shippriority=[$4])
+            HashJoin(keys=[$0 = $2])
+              Project(c_custkey=[$0])
+                Filter(condition=[$1 = 'BUILDING'])
+                  Scan(table=[customer], columns=[c_custkey, c_mktsegment])
+              Filter(condition=[$2 < DATE '1995-03-15'])
+                Scan(table=[orders], columns=[o_orderkey, o_custkey, o_orderdate, o_shippriority])
+          Project(l_orderkey=[$0], l_extendedprice=[$1], l_discount=[$2])
+            Filter(condition=[$3 > DATE '1995-03-15'])
+              Scan(table=[lineitem], columns=[l_orderkey, l_extendedprice, l_discount, l_shipdate])

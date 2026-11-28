@@ -4,3 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+adapters = { path = "../adapters" }
+arrow = { workspace = true, features = ["prettyprint"] }
+clap = { workspace = true }
+exec = { path = "../exec" }
+optimizer = { path = "../optimizer" }
+sql = { path = "../sql" }

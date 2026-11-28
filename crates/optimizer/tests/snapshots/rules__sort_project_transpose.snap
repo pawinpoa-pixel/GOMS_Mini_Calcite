@@ -1,0 +1,13 @@
+---
+source: crates/optimizer/tests/rules.rs
+expression: "rewrite(SortProjectTranspose, &plan)"
+---
+Before:
+Sort(keys=[$0 DESC])
+  Project(o_orderkey=[$0], doubled=[$3 * 2.0])
+    Scan(table=[orders], columns=[o_orderkey, o_custkey, o_orderstatus, o_totalprice, o_orderdate, o_orderpriority, o_clerk, o_shippriority, o_comment])
+
+After (1 rewrite):
+Project(o_orderkey=[$0], doubled=[$3 * 2.0])
+  Sort(keys=[$0 DESC])
+    Scan(table=[orders], columns=[o_orderkey, o_custkey, o_orderstatus, o_totalprice, o_orderdate, o_orderpriority, o_clerk, o_shippriority, o_comment])

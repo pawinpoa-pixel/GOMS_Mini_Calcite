@@ -1,0 +1,12 @@
+---
+source: crates/optimizer/tests/rules.rs
+expression: "rewrite(ProjectRemove, &identity)"
+---
+Before:
+Project(r_regionkey=[$0], r_name=[$1], r_comment=[$2])
+  Filter(condition=[$0 > 1])
+    Scan(table=[region], columns=[r_regionkey, r_name, r_comment])
+
+After (1 rewrite):
+Filter(condition=[$0 > 1])
+  Scan(table=[region], columns=[r_regionkey, r_name, r_comment])

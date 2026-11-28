@@ -36,3 +36,23 @@ three workers.
 cargo build
 cargo test
 ```
+
+The end-to-end TPC-H tests need generated data and are skipped without it:
+
+```sh
+scripts/gen_tpch.sh 0.01
+scripts/gen_tpch.sh 0.1
+```
+
+## Run a query
+
+```sh
+cargo cli -f queries/q6.sql
+cargo cli --data data/sf0.1 "SELECT n_name, count(*) AS suppliers FROM supplier JOIN nation ON s_nationkey = n_nationkey GROUP BY n_name"
+cargo cli "EXPLAIN SELECT * FROM region"
+```
+
+`cargo cli` is an alias (in `.cargo/config.toml`) for `cargo run --release -p cli --`. Run
+`cargo cli --help` for the options, such as `--format csv` to read the CSV copy of the tables,
+or `--no-optimize` to run the plan without the rewrite rules. `EXPLAIN` shows the plan
+before and after optimization, the rules that fired, and the physical plan.

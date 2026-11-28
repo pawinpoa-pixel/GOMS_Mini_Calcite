@@ -1,0 +1,4 @@
+# `cargo cli ...` runs the command-line client, built with optimizations.
+# Example: cargo cli -f queries/q6.sql
+[alias]
+cli = "run --release -p cli --"

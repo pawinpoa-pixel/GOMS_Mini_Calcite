@@ -13,8 +13,9 @@ use crate::types::{Field, Schema};
 /// A node of a logical plan. Children are boxed, so a plan is a tree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LogicalPlan {
-    /// Reads all columns of a table. `schema` is the table's schema, with every field
-    /// qualified by the table name.
+    /// Reads a table. `schema` lists the columns to read, each qualified by the table name:
+    /// at first all of the table's columns, but pruning rules may narrow it to the ones
+    /// the query uses.
     Scan { table: String, schema: Schema },
 
     /// Keeps the rows for which `predicate` is true.
@@ -127,6 +128,49 @@ impl LogicalPlan {
             | LogicalPlan::Limit { input, .. } => vec![input],
             LogicalPlan::Join { left, right, .. } => vec![left, right],
         }
+    }
+
+    /// A copy of this node with its children replaced by `inputs`, given left to right.
+    /// Panics if the number of inputs is wrong for the node.
+    pub fn with_inputs(&self, inputs: Vec<LogicalPlan>) -> LogicalPlan {
+        let mut inputs = inputs.into_iter().map(Box::new);
+        let mut next = || inputs.next().expect("one input per child");
+        let plan = match self {
+            LogicalPlan::Scan { .. } => self.clone(),
+            LogicalPlan::Filter { predicate, .. } => LogicalPlan::Filter {
+                input: next(),
+                predicate: predicate.clone(),
+            },
+            LogicalPlan::Project { exprs, names, .. } => LogicalPlan::Project {
+                input: next(),
+                exprs: exprs.clone(),
+                names: names.clone(),
+            },
+            LogicalPlan::Join { condition, .. } => LogicalPlan::Join {
+                left: next(),
+                right: next(),
+                condition: condition.clone(),
+            },
+            LogicalPlan::Aggregate { group_by, aggs, .. } => LogicalPlan::Aggregate {
+                input: next(),
+                group_by: group_by.clone(),
+                aggs: aggs.clone(),
+            },
+            LogicalPlan::Sort { keys, .. } => LogicalPlan::Sort {
+                input: next(),
+                keys: keys.clone(),
+            },
+            LogicalPlan::Limit { fetch, .. } => LogicalPlan::Limit {
+                input: next(),
+                fetch: *fetch,
+            },
+        };
+        assert!(
+            inputs.next().is_none(),
+            "too many inputs for {}",
+            self.describe()
+        );
+        plan
     }
 
     /// The columns this node produces.
@@ -260,6 +304,30 @@ mod tests {
 
     fn names(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn with_inputs_replaces_children_only() {
+        let join = orders().join(
+            customer(),
+            Expr::binary(BinaryOp::Eq, Expr::col(1), Expr::col(3)),
+        );
+        let swapped = join.with_inputs(vec![customer(), orders()]);
+        match &swapped {
+            LogicalPlan::Join {
+                left,
+                right,
+                condition,
+            } => {
+                assert_eq!(**left, customer());
+                assert_eq!(**right, orders());
+                assert_eq!(condition.to_string(), "$1 = $3");
+            }
+            other => panic!("{other}"),
+        }
+        let limited = orders().limit(5);
+        assert_eq!(limited.with_inputs(vec![customer()]), customer().limit(5));
+        assert_eq!(orders().with_inputs(vec![]), orders());
     }
 
     #[test]

@@ -1,0 +1,9 @@
+---
+source: crates/optimizer/tests/naive_plans.rs
+expression: "physical_plan(\"q1\")"
+---
+Sort(keys=[$0 ASC, $1 ASC])
+  HashAggregate(group=[$0, $1], sum_qty=[SUM($2)], sum_base_price=[SUM($3)], sum_disc_price=[SUM($4)], sum_charge=[SUM($5)], avg_qty=[AVG($2)], avg_price=[AVG($3)], avg_disc=[AVG($6)], count_order=[COUNT(*)])
+    Project(l_returnflag=[$8], l_linestatus=[$9], l_quantity=[$4], l_extendedprice=[$5], $f4=[$5 * (1.0 - $6)], $f5=[$5 * (1.0 - $6) * (1.0 + $7)], l_discount=[$6])
+      Filter(condition=[$10 <= DATE '1998-09-02'])
+        Scan(table=[lineitem], columns=[l_orderkey, l_partkey, l_suppkey, l_linenumber, l_quantity, l_extendedprice, l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate, l_commitdate, l_receiptdate, l_shipinstruct, l_shipmode, l_comment])

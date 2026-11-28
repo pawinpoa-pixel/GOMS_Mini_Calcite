@@ -4,3 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+common = { path = "../common" }
+
+[dev-dependencies]
+insta = { workspace = true }
+sql = { path = "../sql" }

@@ -1,0 +1,20 @@
+---
+source: crates/optimizer/tests/tpch_optimized.rs
+expression: "optimized(\"q1\")"
+---
+Rules fired:
+prune columns: ProjectFilterTranspose x1, ProjectScan x1, ProjectRemove x1
+
+Optimized logical plan:
+Sort(keys=[$0 ASC, $1 ASC])
+  Aggregate(group=[$0, $1], sum_qty=[SUM($2)], sum_base_price=[SUM($3)], sum_disc_price=[SUM($4)], sum_charge=[SUM($5)], avg_qty=[AVG($2)], avg_price=[AVG($3)], avg_disc=[AVG($6)], count_order=[COUNT(*)])
+    Project(l_returnflag=[$4], l_linestatus=[$5], l_quantity=[$0], l_extendedprice=[$1], $f4=[$1 * (1.0 - $2)], $f5=[$1 * (1.0 - $2) * (1.0 + $3)], l_discount=[$2])
+      Filter(condition=[$6 <= DATE '1998-09-02'])
+        Scan(table=[lineitem], columns=[l_quantity, l_extendedprice, l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate])
+
+Physical plan:
+Sort(keys=[$0 ASC, $1 ASC])
+  HashAggregate(group=[$0, $1], sum_qty=[SUM($2)], sum_base_price=[SUM($3)], sum_disc_price=[SUM($4)], sum_charge=[SUM($5)], avg_qty=[AVG($2)], avg_price=[AVG($3)], avg_disc=[AVG($6)], count_order=[COUNT(*)])
+    Project(l_returnflag=[$4], l_linestatus=[$5], l_quantity=[$0], l_extendedprice=[$1], $f4=[$1 * (1.0 - $2)], $f5=[$1 * (1.0 - $2) * (1.0 + $3)], l_discount=[$2])
+      Filter(condition=[$6 <= DATE '1998-09-02'])
+        Scan(table=[lineitem], columns=[l_quantity, l_extendedprice, l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate])
