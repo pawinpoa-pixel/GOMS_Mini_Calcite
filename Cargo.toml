@@ -28,3 +28,9 @@ sqlparser = "0.64"
 insta = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
+
+# Debug builds (tests, `cargo build`) keep full debug info for our own crates, but not for
+# third-party dependencies such as Arrow and Parquet. Their debug info is most of the size
+# of `target/`, and we never step through their code.
+[profile.dev.package."*"]
+debug = false
