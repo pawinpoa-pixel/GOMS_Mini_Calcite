@@ -24,13 +24,19 @@ arrow = { version = "60", default-features = false }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlparser = "0.64"
+# Without the default "recursive-protection" feature, which grows the stack for deeply nested
+# SQL but pulls in a C build step and eight extra crates. Our own planner recurses anyway.
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 insta = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 
-# Debug builds (tests, `cargo build`) keep full debug info for our own crates, but not for
-# third-party dependencies such as Arrow and Parquet. Their debug info is most of the size
-# of `target/`, and we never step through their code.
+# Debug builds (tests, `cargo build`) keep only file and line numbers for our own crates,
+# enough for readable panics and backtraces, and no debug info at all for third-party
+# dependencies such as Arrow and Parquet. Full debug info is most of the size of `target/`,
+# and we never step through the code with a debugger.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 debug = false

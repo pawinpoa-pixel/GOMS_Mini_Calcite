@@ -1,7 +1,5 @@
 //! HashJoin and HashAggregate over small in-memory tables.
 
-mod support;
-
 use std::sync::Arc;
 
 use adapters::MemTable;
@@ -10,7 +8,8 @@ use common::{
     SortKey,
 };
 use exec::{ExecError, collect, execute};
-use support::*;
+
+use crate::support::*;
 
 fn join(left: PhysicalPlan, right: PhysicalPlan, keys: (&[usize], &[usize])) -> PhysicalPlan {
     PhysicalPlan::HashJoin {

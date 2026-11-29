@@ -2,6 +2,8 @@
 name = "tpch-tests"
 version.workspace = true
 edition.workspace = true
+# The integration tests are modules of one binary; see tests/main.rs.
+autotests = false
 publish = false
 
 [dependencies]
@@ -11,3 +13,7 @@ common = { path = "../crates/common" }
 exec = { path = "../crates/exec" }
 optimizer = { path = "../crates/optimizer" }
 sql = { path = "../crates/sql" }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

@@ -1,7 +1,8 @@
 //! Every kind of invalid or unsupported SQL must fail with a clear message.
 //!
-//! The messages are kept in one snapshot (`tests/snapshots/errors__error_messages.snap`),
-//! which doubles as a readable list of what the frontend rejects and why.
+//! The messages are kept in one snapshot,
+//! `tests/snapshots/integration__errors__error_messages.snap`, which doubles as a readable
+//! list of what the frontend rejects and why.
 
 use sql::{SqlError, TpchSchemas, plan_sql};
 

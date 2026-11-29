@@ -1,10 +1,9 @@
 //! Scan, Filter, Project, Sort, TopN, Limit and Exchange over small in-memory tables.
 
-mod support;
-
 use common::{BinaryOp, DataType, Distribution, Expr, Field, PhysicalPlan, Schema, SortKey};
 use exec::{ExecError, collect};
-use support::*;
+
+use crate::support::*;
 
 #[test]
 fn scan_reads_every_partition() {

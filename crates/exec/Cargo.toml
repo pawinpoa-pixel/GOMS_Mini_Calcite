@@ -2,9 +2,15 @@
 name = "exec"
 version.workspace = true
 edition.workspace = true
+# The integration tests are modules of one binary; see tests/main.rs.
+autotests = false
 
 [dependencies]
 adapters = { path = "../adapters" }
 arrow = { workspace = true }
 common = { path = "../common" }
 thiserror = { workspace = true }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
