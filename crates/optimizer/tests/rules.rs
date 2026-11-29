@@ -4,8 +4,7 @@
 //! `snapshots/integration__rules__before_and_after.snap`, shows every plan before and after
 //! and reads as a catalog of what each rule does. Plans come from SQL over the TPC-H schemas
 //! where SQL can express the pattern, and are built by hand where it cannot (for example a
-//! Filter above a Project). Accept intended changes with
-//! `INSTA_UPDATE=always cargo test -p optimizer`.
+//! Filter above a Project). Accept intended changes with `INSTA_UPDATE=always cargo test`.
 
 use common::{AggregateCall, AggregateFunction, BinaryOp, Expr, LogicalPlan, SortKey};
 use optimizer::rules::*;

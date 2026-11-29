@@ -1,7 +1,7 @@
 //! The TPC-H test queries after the default rule program, kept in one snapshot,
 //! `snapshots/integration__tpch_optimized__queries.snap`. For each query it shows the rules
 //! that fired, the optimized logical plan and the physical plan the executor runs. Accept
-//! intended changes with `INSTA_UPDATE=always cargo test -p optimizer`.
+//! intended changes with `INSTA_UPDATE=always cargo test`.
 
 use std::path::PathBuf;
 

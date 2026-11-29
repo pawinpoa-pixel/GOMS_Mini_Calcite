@@ -91,13 +91,17 @@ pub enum PhysicalPlan {
         input: Box<PhysicalPlan>,
         distribution: Distribution,
     },
+
+    /// The output of an earlier stage, as gathered by the Exchange that the coordinator
+    /// cut out of the plan. Only appears in the fragments sent to workers.
+    StageInput { stage: usize, schema: Schema },
 }
 
 impl PhysicalPlan {
     /// The node's children, left to right.
     pub fn inputs(&self) -> Vec<&PhysicalPlan> {
         match self {
-            PhysicalPlan::Scan { .. } => vec![],
+            PhysicalPlan::Scan { .. } | PhysicalPlan::StageInput { .. } => vec![],
             PhysicalPlan::Filter { input, .. }
             | PhysicalPlan::Project { input, .. }
             | PhysicalPlan::HashAggregate { input, .. }
@@ -112,7 +116,9 @@ impl PhysicalPlan {
     /// The columns this node produces. Also checks that every column index is in range.
     pub fn schema(&self) -> Result<Schema> {
         match self {
-            PhysicalPlan::Scan { schema, .. } => Ok(schema.clone()),
+            PhysicalPlan::Scan { schema, .. } | PhysicalPlan::StageInput { schema, .. } => {
+                Ok(schema.clone())
+            }
             PhysicalPlan::Filter { input, predicate } => {
                 let schema = input.schema()?;
                 predicate.data_type(&schema)?;
@@ -188,5 +194,47 @@ fn check_columns(schema: &Schema, columns: &[usize]) -> Result<()> {
             len: schema.len(),
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{DataType, Field};
+
+    fn scan() -> Box<PhysicalPlan> {
+        let columns = ["a", "b"].map(|name| Field::new(name, DataType::Int64));
+        Box::new(PhysicalPlan::Scan {
+            table: "t".into(),
+            schema: Schema::new(columns.to_vec()),
+        })
+    }
+
+    #[test]
+    fn schema_rejects_bad_column_indices_and_split_avg() {
+        let join = |left_keys: Vec<usize>, right_keys: Vec<usize>| PhysicalPlan::HashJoin {
+            left: scan(),
+            right: scan(),
+            left_keys,
+            right_keys,
+            filter: None,
+        };
+        assert!(join(vec![1], vec![0]).schema().is_ok());
+        assert!(join(vec![0, 1], vec![0]).schema().is_err());
+        assert!(join(vec![0], vec![2]).schema().is_err());
+
+        let exchange = PhysicalPlan::Exchange {
+            input: scan(),
+            distribution: Distribution::Hash(vec![2]),
+        };
+        assert!(exchange.schema().is_err());
+
+        let split_avg = PhysicalPlan::HashAggregate {
+            input: scan(),
+            group_by: vec![],
+            aggs: vec![AggregateCall::new(AggregateFunction::Avg, Some(0), "a")],
+            mode: AggregateMode::Partial,
+        };
+        assert!(split_avg.schema().is_err());
     }
 }

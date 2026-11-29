@@ -5,6 +5,6 @@ edition.workspace = true
 
 [dependencies]
 common = { path = "../common" }
-arrow = { workspace = true, features = ["csv"] }
+arrow = { workspace = true }
 parquet = { workspace = true }
 thiserror = { workspace = true }

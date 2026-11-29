@@ -1,16 +1,19 @@
 //! Command-line client: runs SQL on the TPC-H data and prints the result or EXPLAIN output.
 //!
-//! For now everything runs in this process. Later stages send the query to the coordinator
-//! instead.
+//! By default everything runs in this process. With `--coordinator URL` the query is sent
+//! to a running coordinator instead, which runs it on its workers.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use adapters::{Catalog, Format};
+use arrow::compute::concat_batches;
+use arrow::record_batch::RecordBatch;
 use arrow::util::pretty::pretty_format_batches;
-use clap::{Parser, ValueEnum};
-use exec::{ExecContext, collect};
+use clap::Parser;
+use coordinator::client::{Reply, send_query};
+use exec::{ExecContext, collect, ipc};
 use sql::{PlannedStatement, plan_sql};
 
 /// Run a SQL query on TPC-H data with the Mini-Calcite engine.
@@ -28,9 +31,9 @@ struct Args {
     #[arg(long, default_value = "data/sf0.01")]
     data: PathBuf,
 
-    /// Which copy of the tables to read.
-    #[arg(long, value_enum, default_value_t = FileFormat::Parquet)]
-    format: FileFormat,
+    /// Which copy of the tables to read: parquet or csv.
+    #[arg(long, default_value = "parquet")]
+    format: Format,
 
     /// Print at most this many result rows.
     #[arg(long, default_value_t = 50)]
@@ -40,12 +43,12 @@ struct Args {
     /// plan).
     #[arg(long)]
     no_optimize: bool,
-}
 
-#[derive(Clone, Copy, ValueEnum)]
-enum FileFormat {
-    Parquet,
-    Csv,
+    /// Send the query to the coordinator at this URL (for example http://127.0.0.1:7000)
+    /// instead of running it here. The coordinator chooses the data, so --data and
+    /// --format are ignored.
+    #[arg(long, conflicts_with = "no_optimize")]
+    coordinator: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -65,11 +68,10 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
         (None, None) => return Err("give a SQL query or --file (see --help)".into()),
     };
-    let format = match args.format {
-        FileFormat::Parquet => Format::Parquet,
-        FileFormat::Csv => Format::Csv,
-    };
-    let catalog = Catalog::tpch(&args.data, format)
+    if let Some(url) = &args.coordinator {
+        return run_remote(url, &text, args.max_rows);
+    }
+    let catalog = Catalog::tpch(&args.data, args.format)
         .map_err(|e| format!("cannot load the tables in {}: {e}", args.data.display()))?;
 
     let start = Instant::now();
@@ -97,12 +99,37 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let batch = collect(&physical, &ExecContext::new(catalog))?;
-    let elapsed = start.elapsed();
-    let shown = batch.slice(0, batch.num_rows().min(args.max_rows));
-    println!("{}", pretty_format_batches(&[shown])?);
+    print_rows(&batch, args.max_rows, start.elapsed());
+    Ok(())
+}
+
+fn run_remote(url: &str, sql: &str, max_rows: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    let reply = tokio::runtime::Runtime::new()?.block_on(send_query(url, sql))?;
+    match reply {
+        Reply::Explain(text) => print!("{text}"),
+        Reply::Rows { ipc, stages } => {
+            let (schema, batches) = ipc::decode(&ipc)?;
+            print_rows(
+                &concat_batches(&schema, &batches)?,
+                max_rows,
+                start.elapsed(),
+            );
+            println!("ran {stages}");
+        }
+    }
+    Ok(())
+}
+
+fn print_rows(batch: &RecordBatch, max_rows: usize, elapsed: Duration) {
+    let shown = batch.slice(0, batch.num_rows().min(max_rows));
+    match pretty_format_batches(&[shown]) {
+        Ok(table) => println!("{table}"),
+        Err(e) => eprintln!("cannot print the rows: {e}"),
+    }
     let rows = batch.num_rows();
-    let note = if rows > args.max_rows {
-        format!(", showing the first {}", args.max_rows)
+    let note = if rows > max_rows {
+        format!(", showing the first {max_rows}")
     } else {
         String::new()
     };
@@ -111,5 +138,4 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         if rows == 1 { "" } else { "s" },
         elapsed.as_secs_f64() * 1000.0
     );
-    Ok(())
 }

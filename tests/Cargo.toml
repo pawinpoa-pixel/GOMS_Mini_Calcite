@@ -8,11 +8,17 @@ publish = false
 
 [dependencies]
 adapters = { path = "../crates/adapters" }
-arrow = { workspace = true, features = ["csv"] }
+arrow = { workspace = true }
 common = { path = "../crates/common" }
 exec = { path = "../crates/exec" }
 optimizer = { path = "../crates/optimizer" }
 sql = { path = "../crates/sql" }
+
+[dev-dependencies]
+axum = { workspace = true }
+coordinator = { path = "../crates/coordinator" }
+tokio = { workspace = true }
+worker = { path = "../crates/worker" }
 
 [[test]]
 name = "integration"

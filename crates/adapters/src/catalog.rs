@@ -20,6 +20,19 @@ pub enum Format {
     Parquet,
 }
 
+/// `parquet` or `csv`, as given on the command line.
+impl std::str::FromStr for Format {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, String> {
+        match text.to_lowercase().as_str() {
+            "parquet" => Ok(Format::Parquet),
+            "csv" => Ok(Format::Csv),
+            _ => Err(format!("unknown format {text:?}, expected parquet or csv")),
+        }
+    }
+}
+
 /// A set of named tables. Names are case-insensitive, as in SQL.
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {

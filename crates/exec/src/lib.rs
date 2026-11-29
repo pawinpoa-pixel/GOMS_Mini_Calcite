@@ -8,5 +8,6 @@ pub use context::ExecContext;
 pub use error::{ExecError, Result};
 
 pub mod execute;
+pub mod ipc;
 pub mod ops;
 pub use execute::{collect, execute};

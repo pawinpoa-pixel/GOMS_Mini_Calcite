@@ -10,7 +10,7 @@ use arrow::record_batch::RecordBatch;
 use common::PhysicalPlan;
 
 use crate::context::ExecContext;
-use crate::error::Result;
+use crate::error::{ExecError, Result};
 use crate::ops::aggregate::{self, AggregateSpec};
 use crate::ops::join::{self, JoinSpec};
 use crate::ops::{filter, limit, project, scan, sort};
@@ -65,6 +65,10 @@ pub fn execute(plan: &PhysicalPlan, ctx: &ExecContext) -> Result<Vec<RecordBatch
         // In a single process all rows are already in one place, so moving rows between
         // workers is a no-op. The distributed engine replaces Exchange with real transfers.
         PhysicalPlan::Exchange { input, .. } => run(input)?,
+        PhysicalPlan::StageInput { stage, .. } => match ctx.stage_input(*stage) {
+            Some(batches) => batches.to_vec(),
+            None => return Err(ExecError::MissingStageInput(*stage)),
+        },
     })
 }
 

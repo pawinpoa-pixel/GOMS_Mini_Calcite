@@ -1,7 +1,7 @@
 //! Scan, Filter, Project, Sort, TopN, Limit and Exchange over small in-memory tables.
 
 use common::{BinaryOp, DataType, Distribution, Expr, Field, PhysicalPlan, Schema, SortKey};
-use exec::{ExecError, collect};
+use exec::{ExecError, collect, execute};
 
 use crate::support::*;
 
@@ -171,4 +171,17 @@ fn exchange_passes_rows_through_locally() {
         distribution: Distribution::Singleton,
     };
     assert_eq!(rows(&plan), rows(&sales_scan()));
+}
+
+#[test]
+fn stage_input_reads_the_rows_the_context_provides() {
+    let schema = sales_scan().schema().unwrap();
+    let input = PhysicalPlan::StageInput { stage: 3, schema };
+    let rows_of_stage = execute(&sales_scan(), &context()).unwrap();
+    let ctx = context().with_stage_input(3, rows_of_stage);
+    assert_eq!(collect(&input, &ctx).unwrap().num_rows(), 5);
+    assert!(matches!(
+        collect(&input, &context()),
+        Err(ExecError::MissingStageInput(3))
+    ));
 }

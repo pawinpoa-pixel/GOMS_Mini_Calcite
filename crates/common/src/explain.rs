@@ -105,6 +105,7 @@ impl PhysicalPlan {
             PhysicalPlan::Exchange { distribution, .. } => {
                 format!("Exchange(distribution=[{distribution}])")
             }
+            PhysicalPlan::StageInput { stage, .. } => format!("StageInput(stage=[{stage}])"),
         }
     }
 }

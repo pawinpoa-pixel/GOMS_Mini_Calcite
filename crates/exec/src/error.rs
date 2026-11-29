@@ -22,6 +22,10 @@ pub enum ExecError {
     /// The plan is valid but uses something the executor cannot run.
     #[error("cannot execute: {0}")]
     Unsupported(String),
+
+    /// The plan reads the output of a stage that the context does not provide.
+    #[error("no input rows for stage {0}")]
+    MissingStageInput(usize),
 }
 
 pub type Result<T, E = ExecError> = std::result::Result<T, E>;

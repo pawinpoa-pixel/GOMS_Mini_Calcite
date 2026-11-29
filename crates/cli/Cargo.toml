@@ -5,8 +5,10 @@ edition.workspace = true
 
 [dependencies]
 adapters = { path = "../adapters" }
-arrow = { workspace = true, features = ["prettyprint"] }
+arrow = { workspace = true }
 clap = { workspace = true }
+coordinator = { path = "../coordinator" }
 exec = { path = "../exec" }
 optimizer = { path = "../optimizer" }
 sql = { path = "../sql" }
+tokio = { workspace = true }

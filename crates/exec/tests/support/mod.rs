@@ -1,7 +1,5 @@
 //! Small in-memory tables and helpers shared by the executor tests.
 
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use adapters::{Catalog, MemTable};

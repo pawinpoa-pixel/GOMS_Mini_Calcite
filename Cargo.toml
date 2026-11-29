@@ -16,11 +16,12 @@ members = [
 version = "0.1.0"
 edition = "2024"
 
-# Shared third-party dependency versions are declared here as each stage needs them,
-# and crates refer to them with `dep = { workspace = true }`.
+# Every third-party dependency is declared here, with all the features any crate needs, and
+# crates refer to it with `dep = { workspace = true }` and no features of their own. Then a
+# dependency is compiled the same way whichever package is built (`cargo test -p sql`,
+# `cargo cli`, ...), instead of once more for every different feature set.
 [workspace.dependencies]
-# Arrow optional features (csv, ipc, ...) are enabled per crate, only where they are used.
-arrow = { version = "60", default-features = false }
+arrow = { version = "60", default-features = false, features = ["csv", "ipc", "prettyprint"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -30,13 +31,19 @@ sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 insta = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
+# HTTP between the coordinator and the workers. Plain HTTP only, so no TLS stack.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 
 # Debug builds (tests, `cargo build`) keep only file and line numbers for our own crates,
 # enough for readable panics and backtraces, and no debug info at all for third-party
 # dependencies such as Arrow and Parquet. Full debug info is most of the size of `target/`,
-# and we never step through the code with a debugger.
+# and we never step through the code with a debugger. Incremental compilation is off: its
+# cache took a third of `target/` and did not make rebuilds of our small crates faster.
 [profile.dev]
 debug = "line-tables-only"
+incremental = false
 
 [profile.dev.package."*"]
 debug = false

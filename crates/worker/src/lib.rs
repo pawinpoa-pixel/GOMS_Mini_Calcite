@@ -1,0 +1,150 @@
+//! A worker: runs the tasks the coordinator sends and serves their output.
+//!
+//! | Request                                                | Answer                            |
+//! |--------------------------------------------------------|-----------------------------------|
+//! | `POST /tasks` with a JSON `TaskRequest`                | runs it, then `{"rows": n}`       |
+//! | `GET /queries/{q}/stages/{s}/tasks/{t}/output`         | that task's output, Arrow IPC     |
+//! | `DELETE /queries/{q}`                                  | forgets every output of query `q` |
+//!
+//! A task first fetches the output of the stages it reads, from whichever workers ran
+//! them, then executes its plan fragment. Its output stays in memory until the query ends.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use adapters::Catalog;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Json, Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use common::task::{ARROW_STREAM, TaskRequest, TaskResponse};
+use exec::{ExecContext, ExecError, execute, ipc};
+use thiserror::Error;
+
+/// (query, stage, task)
+type TaskKey = (u64, usize, usize);
+
+pub struct Worker {
+    catalog: Catalog,
+    client: reqwest::Client,
+    outputs: Mutex<HashMap<TaskKey, Bytes>>,
+    tasks_run: AtomicUsize,
+}
+
+#[derive(Debug, Error)]
+pub enum WorkerError {
+    #[error(transparent)]
+    Exec(#[from] ExecError),
+
+    #[error("fetching {url} failed: {message}")]
+    Fetch { url: String, message: String },
+}
+
+impl IntoResponse for WorkerError {
+    fn into_response(self) -> Response {
+        (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()).into_response()
+    }
+}
+
+impl Worker {
+    pub fn new(catalog: Catalog) -> Self {
+        Worker {
+            catalog,
+            client: reqwest::Client::new(),
+            outputs: Mutex::new(HashMap::new()),
+            tasks_run: AtomicUsize::new(0),
+        }
+    }
+
+    /// How many tasks this worker has finished.
+    pub fn tasks_run(&self) -> usize {
+        self.tasks_run.load(Ordering::Relaxed)
+    }
+
+    /// How many task outputs this worker still holds in memory.
+    pub fn outputs_held(&self) -> usize {
+        self.outputs.lock().unwrap().len()
+    }
+
+    async fn run_task(&self, request: TaskRequest) -> Result<TaskResponse, WorkerError> {
+        let mut ctx = ExecContext::new(self.catalog.clone());
+        if let Some(partition) = request.partition {
+            ctx = ctx.with_partition(partition);
+        }
+        for input in &request.inputs {
+            let mut batches = Vec::new();
+            for url in &input.urls {
+                batches.extend(ipc::decode(&self.fetch(url).await?)?.1);
+            }
+            ctx = ctx.with_stage_input(input.stage, batches);
+        }
+        // Executing is CPU work, so it runs on a thread where blocking is allowed.
+        let plan = request.plan;
+        let run = move || -> Result<(Vec<u8>, usize), ExecError> {
+            let batches = execute(&plan, &ctx)?;
+            let rows = batches.iter().map(|b| b.num_rows()).sum();
+            Ok((ipc::encode(&plan.schema()?.to_arrow(), &batches)?, rows))
+        };
+        let (output, rows) = tokio::task::spawn_blocking(run)
+            .await
+            .expect("task execution panicked")?;
+        let key = (request.query, request.stage, request.task);
+        self.outputs
+            .lock()
+            .unwrap()
+            .insert(key, Bytes::from(output));
+        self.tasks_run.fetch_add(1, Ordering::Relaxed);
+        Ok(TaskResponse { rows })
+    }
+
+    async fn fetch(&self, url: &str) -> Result<Bytes, WorkerError> {
+        let error = |message: String| WorkerError::Fetch {
+            url: url.to_string(),
+            message,
+        };
+        let response = self.client.get(url).send().await;
+        let response = response.map_err(|e| error(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(error(response.status().to_string()));
+        }
+        response.bytes().await.map_err(|e| error(e.to_string()))
+    }
+}
+
+pub fn router(worker: Arc<Worker>) -> Router {
+    Router::new()
+        .route("/tasks", post(run_task))
+        .route(
+            "/queries/{query}/stages/{stage}/tasks/{task}/output",
+            get(output),
+        )
+        .route("/queries/{query}", delete(forget_query))
+        .route("/health", get(|| async { "ok" }))
+        .with_state(worker)
+}
+
+async fn run_task(
+    State(worker): State<Arc<Worker>>,
+    Json(request): Json<TaskRequest>,
+) -> Result<Json<TaskResponse>, WorkerError> {
+    Ok(Json(worker.run_task(request).await?))
+}
+
+async fn output(State(worker): State<Arc<Worker>>, Path(key): Path<TaskKey>) -> Response {
+    match worker.outputs.lock().unwrap().get(&key) {
+        Some(bytes) => ([(header::CONTENT_TYPE, ARROW_STREAM)], bytes.clone()).into_response(),
+        None => (StatusCode::NOT_FOUND, "no such task output").into_response(),
+    }
+}
+
+async fn forget_query(State(worker): State<Arc<Worker>>, Path(query): Path<u64>) -> StatusCode {
+    worker
+        .outputs
+        .lock()
+        .unwrap()
+        .retain(|key, _| key.0 != query);
+    StatusCode::NO_CONTENT
+}

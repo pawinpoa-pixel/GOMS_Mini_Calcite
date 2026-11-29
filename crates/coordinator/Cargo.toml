@@ -4,3 +4,16 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+adapters = { path = "../adapters" }
+axum = { workspace = true }
+clap = { workspace = true }
+common = { path = "../common" }
+optimizer = { path = "../optimizer" }
+reqwest = { workspace = true }
+serde = { workspace = true }
+sql = { path = "../sql" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

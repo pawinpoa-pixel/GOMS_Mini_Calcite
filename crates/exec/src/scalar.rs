@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int64Array, StringArray,
-    new_null_array,
 };
 use arrow::datatypes::DataType as ArrowType;
 use common::{DataType, ScalarValue};
@@ -72,11 +71,6 @@ pub fn from_values(data_type: DataType, values: &[ScalarValue]) -> Result<ArrayR
         DataType::Utf8 => build!(StringArray, Utf8),
         DataType::Date32 => build!(Date32Array, Date32),
     })
-}
-
-/// An all-null array, for columns with no values yet.
-pub fn nulls(data_type: DataType, len: usize) -> ArrayRef {
-    new_null_array(&data_type.to_arrow(), len)
 }
 
 /// Downcasts an array whose Arrow type has already been checked.
