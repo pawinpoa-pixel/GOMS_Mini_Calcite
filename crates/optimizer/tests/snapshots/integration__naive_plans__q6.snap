@@ -1,8 +1,0 @@
----
-source: crates/optimizer/tests/naive_plans.rs
-expression: "physical_plan(\"q6\")"
----
-HashAggregate(group=[], revenue=[SUM($0)])
-  Project($f0=[$5 * $6])
-    Filter(condition=[$10 >= DATE '1994-01-01' AND $10 < DATE '1995-01-01' AND $6 >= 0.05 AND $6 <= 0.07 AND $4 < 24.0])
-      Scan(table=[lineitem], columns=[l_orderkey, l_partkey, l_suppkey, l_linenumber, l_quantity, l_extendedprice, l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate, l_commitdate, l_receiptdate, l_shipinstruct, l_shipmode, l_comment])

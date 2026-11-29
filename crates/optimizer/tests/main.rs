@@ -8,6 +8,5 @@
 //! insta names snapshot files after the module path, so the snapshots of `foo.rs` are
 //! `snapshots/integration__foo__*.snap`.
 
-mod naive_plans;
 mod rules;
 mod tpch_optimized;

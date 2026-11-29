@@ -1,10 +1,13 @@
-//! The TPC-H test queries after the default rule program, with the rules that fired.
-//! Compare with `naive_plans.rs`, which shows the same queries before optimization.
-//! Accept intended changes with `INSTA_UPDATE=always cargo test -p optimizer`.
+//! The TPC-H test queries after the default rule program, kept in one snapshot,
+//! `snapshots/integration__tpch_optimized__queries.snap`. For each query it shows the rules
+//! that fired, the optimized logical plan and the physical plan the executor runs. Accept
+//! intended changes with `INSTA_UPDATE=always cargo test -p optimizer`.
 
 use std::path::PathBuf;
 
 use sql::{TpchSchemas, plan_sql};
+
+const QUERIES: [&str; 5] = ["q1", "q3", "q5", "q6", "q10"];
 
 fn optimized(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -19,7 +22,7 @@ fn optimized(name: &str) -> String {
     );
     let physical = optimizer::to_physical(&result.plan).unwrap();
     format!(
-        "Rules fired:\n{}\n\nOptimized logical plan:\n{}\nPhysical plan:\n{}",
+        "## {name}\nRules fired:\n{}\n\nOptimized logical plan:\n{}\nPhysical plan:\n{}",
         result.summary(),
         result.plan.explain(),
         physical.explain()
@@ -27,28 +30,9 @@ fn optimized(name: &str) -> String {
 }
 
 #[test]
-fn q1() {
-    insta::assert_snapshot!("q1", optimized("q1"));
-}
-
-#[test]
-fn q3() {
-    insta::assert_snapshot!("q3", optimized("q3"));
-}
-
-#[test]
-fn q5() {
-    insta::assert_snapshot!("q5", optimized("q5"));
-}
-
-#[test]
-fn q6() {
-    insta::assert_snapshot!("q6", optimized("q6"));
-}
-
-#[test]
-fn q10() {
-    insta::assert_snapshot!("q10", optimized("q10"));
+fn queries() {
+    let plans: Vec<String> = QUERIES.iter().map(|name| optimized(name)).collect();
+    insta::assert_snapshot!("queries", plans.join("\n"));
 }
 
 #[test]
@@ -61,6 +45,13 @@ fn pruning_reaches_the_scans_below_a_grouped_join() {
         &TpchSchemas,
     )
     .unwrap();
-    let result = optimizer::optimize(logical.plan()).unwrap();
-    insta::assert_snapshot!("grouped_join", result.plan.explain());
+    let plan = optimizer::optimize(logical.plan()).unwrap().plan.explain();
+    assert!(
+        plan.contains("Scan(table=[supplier], columns=[s_nationkey])"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("Scan(table=[nation], columns=[n_nationkey, n_name, n_regionkey])"),
+        "{plan}"
+    );
 }

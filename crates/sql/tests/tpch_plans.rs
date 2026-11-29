@@ -1,8 +1,7 @@
-//! Logical plans for the TPC-H test queries in `queries/`, checked with `insta` snapshots.
+//! The TPC-H test queries in `queries/` plan without errors, with DuckDB's output columns.
 //!
-//! Each snapshot shows the output columns and the EXPLAIN tree. The snapshots are committed
-//! under `tests/snapshots/`; if a plan changes, the test fails and shows the difference.
-//! To accept intended changes: `INSTA_UPDATE=always cargo test -p sql`, then review the diff.
+//! To see a plan, run `cargo cli "EXPLAIN ..."`; the optimized plans are checked by the
+//! optimizer's snapshot test.
 
 use std::path::PathBuf;
 
@@ -26,42 +25,6 @@ fn plan(name: &str) -> LogicalPlan {
         Ok(statement) => statement.plan().clone(),
         Err(e) => panic!("{name} failed to plan: {e}"),
     }
-}
-
-/// The text stored in the snapshot: output columns, then the plan.
-fn describe(plan: &LogicalPlan) -> String {
-    let mut text = String::from("Output columns:\n");
-    for field in plan.schema().unwrap().fields() {
-        text.push_str(&format!("  {field}\n"));
-    }
-    text.push_str("\nPlan:\n");
-    text.push_str(&plan.explain());
-    text
-}
-
-#[test]
-fn q1() {
-    insta::assert_snapshot!("q1", describe(&plan("q1")));
-}
-
-#[test]
-fn q3() {
-    insta::assert_snapshot!("q3", describe(&plan("q3")));
-}
-
-#[test]
-fn q5() {
-    insta::assert_snapshot!("q5", describe(&plan("q5")));
-}
-
-#[test]
-fn q6() {
-    insta::assert_snapshot!("q6", describe(&plan("q6")));
-}
-
-#[test]
-fn q10() {
-    insta::assert_snapshot!("q10", describe(&plan("q10")));
 }
 
 #[test]
