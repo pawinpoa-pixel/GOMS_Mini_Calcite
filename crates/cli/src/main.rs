@@ -35,6 +35,10 @@ struct Args {
     #[arg(long, default_value = "parquet")]
     format: Format,
 
+    /// Read TPC-H tables from MINICALCITE_POSTGRES_URL instead of local files.
+    #[arg(long, conflicts_with = "coordinator")]
+    postgres: bool,
+
     /// Print at most this many result rows.
     #[arg(long, default_value_t = 50)]
     max_rows: usize,
@@ -75,8 +79,14 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(url) = &args.coordinator {
         return run_remote(url, &text, args.max_rows);
     }
-    let catalog = Catalog::tpch(&args.data, args.format)
-        .map_err(|e| format!("cannot load the tables in {}: {e}", args.data.display()))?;
+    let catalog = if args.postgres {
+        let connection = std::env::var("MINICALCITE_POSTGRES_URL")
+            .map_err(|_| "set MINICALCITE_POSTGRES_URL to use --postgres")?;
+        Catalog::tpch_postgres(&connection)?
+    } else {
+        Catalog::tpch(&args.data, args.format)
+            .map_err(|e| format!("cannot load the tables in {}: {e}", args.data.display()))?
+    };
 
     let start = Instant::now();
     let statement = plan_sql(&text, &catalog)?;

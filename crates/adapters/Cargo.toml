@@ -8,3 +8,5 @@ common = { path = "../common" }
 arrow = { workspace = true }
 parquet = { workspace = true }
 thiserror = { workspace = true }
+chrono = { workspace = true }
+postgres = { workspace = true }

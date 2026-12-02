@@ -6,7 +6,10 @@ use adapters::{Catalog, Format, MemTable};
 use arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
 use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
-use common::{DataType, Field, Schema};
+use common::{
+    AggregateCall, AggregateFunction, AggregateMode, DataType, Distribution, Field, PhysicalPlan,
+    Schema, SortKey,
+};
 use coordinator::{Coordinator, CoordinatorError, QueryOutput, QueryResult};
 use exec::ipc;
 use tpch_tests::{compare, query_text, read_golden, repo_root, run_sql};
@@ -46,6 +49,15 @@ impl Cluster {
         }
     }
 
+    async fn run_plan(
+        &self,
+        plan: &PhysicalPlan,
+    ) -> Result<(RecordBatch, QueryOutput), CoordinatorError> {
+        let output = self.coordinator.run(plan).await?;
+        let (schema, batches) = ipc::decode(&output.ipc).unwrap();
+        Ok((concat_batches(&schema, &batches).unwrap(), output))
+    }
+
     fn tasks_per_worker(&self) -> Vec<usize> {
         self.workers.iter().map(|w| w.tasks_run()).collect()
     }
@@ -53,6 +65,121 @@ impl Cluster {
 
 fn tasks_per_stage(output: &QueryOutput) -> Vec<usize> {
     output.stages.iter().map(|s| s.tasks.len()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shuffle_and_broadcast_join_match_local_execution() {
+    let catalog = sales();
+    let cluster = Cluster::start(catalog.clone()).await;
+    let schema = catalog.get("sales").unwrap().schema().clone();
+    let scan = || PhysicalPlan::Scan {
+        table: "sales".into(),
+        schema: schema.clone(),
+    };
+    let exchange = |plan, distribution| PhysicalPlan::Exchange {
+        input: Box::new(plan),
+        distribution,
+    };
+    let join = |left, right| PhysicalPlan::HashJoin {
+        left: Box::new(left),
+        right: Box::new(right),
+        left_keys: vec![1],
+        right_keys: vec![1],
+        filter: None,
+    };
+    let sort = |plan| PhysicalPlan::Sort {
+        input: Box::new(plan),
+        keys: vec![SortKey::asc(0), SortKey::asc(3)],
+    };
+    let local = sort(join(scan(), scan()));
+    let expected = exec::collect(&local, &exec::ExecContext::new(catalog)).unwrap();
+    let shuffle = sort(exchange(
+        join(
+            exchange(scan(), Distribution::Hash(vec![1])),
+            exchange(scan(), Distribution::Hash(vec![1])),
+        ),
+        Distribution::Singleton,
+    ));
+    let broadcast = sort(exchange(
+        join(scan(), exchange(scan(), Distribution::Broadcast)),
+        Distribution::Singleton,
+    ));
+    let (actual, report) = cluster.run_plan(&shuffle).await.unwrap();
+    compare(&actual, &expected).unwrap();
+    assert_eq!(tasks_per_stage(&report), [3, 3, 3, 1]);
+    let (actual, report) = cluster.run_plan(&broadcast).await.unwrap();
+    compare(&actual, &expected).unwrap();
+    assert_eq!(tasks_per_stage(&report), [3, 3, 1]);
+    let expected_scan = exec::collect(
+        &PhysicalPlan::Sort {
+            input: Box::new(scan()),
+            keys: vec![SortKey::asc(0)],
+        },
+        &exec::ExecContext::new(sales()),
+    )
+    .unwrap();
+    let gathered = PhysicalPlan::Sort {
+        input: Box::new(exchange(scan(), Distribution::Hash(vec![1]))),
+        keys: vec![SortKey::asc(0)],
+    };
+    let (actual, report) = cluster.run_plan(&gathered).await.unwrap();
+    compare(&actual, &expected_scan).unwrap();
+    assert_eq!(tasks_per_stage(&report), [3, 1]);
+    assert!(
+        cluster
+            .workers
+            .iter()
+            .all(|worker| worker.outputs_held() == 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shuffled_partial_aggregate_matches_local_execution() {
+    let catalog = sales();
+    let schema = catalog.get("sales").unwrap().schema().clone();
+    let scan = || PhysicalPlan::Scan {
+        table: "sales".into(),
+        schema: schema.clone(),
+    };
+    let aggs = vec![
+        AggregateCall::new(AggregateFunction::Sum, Some(2), "total"),
+        AggregateCall::new(AggregateFunction::Count, None, "n"),
+    ];
+    let local = PhysicalPlan::HashAggregate {
+        input: Box::new(scan()),
+        group_by: vec![1],
+        aggs: aggs.clone(),
+        mode: AggregateMode::Single,
+    };
+    let partial = PhysicalPlan::HashAggregate {
+        input: Box::new(scan()),
+        group_by: vec![1],
+        aggs,
+        mode: AggregateMode::Partial,
+    };
+    let exchange = |plan, distribution| PhysicalPlan::Exchange {
+        input: Box::new(plan),
+        distribution,
+    };
+    let final_aggregate = PhysicalPlan::HashAggregate {
+        input: Box::new(exchange(partial, Distribution::Hash(vec![0]))),
+        group_by: vec![0],
+        aggs: vec![
+            AggregateCall::new(AggregateFunction::Sum, Some(1), "total"),
+            AggregateCall::new(AggregateFunction::Count, Some(2), "n"),
+        ],
+        mode: AggregateMode::Final,
+    };
+    let sort = |plan| PhysicalPlan::Sort {
+        input: Box::new(plan),
+        keys: vec![SortKey::asc(0)],
+    };
+    let expected = exec::collect(&sort(local), &exec::ExecContext::new(catalog.clone())).unwrap();
+    let plan = sort(exchange(final_aggregate, Distribution::Singleton));
+    let cluster = Cluster::start(catalog).await;
+    let (actual, report) = cluster.run_plan(&plan).await.unwrap();
+    compare(&actual, &expected).unwrap();
+    assert_eq!(tasks_per_stage(&report), [3, 3, 1]);
 }
 
 /// `sales(id, region, price)` in three partitions, one per worker.
@@ -134,6 +261,7 @@ async fn q6_on_three_workers_matches_duckdb() {
             eprintln!("skipping {sf}: {} not found", dir.display());
             continue;
         }
+
         let cluster = Cluster::start(Catalog::tpch(&dir, Format::Parquet).unwrap()).await;
         let (rows, output) = cluster.run(&query_text("q6")).await.unwrap();
         let golden = repo_root().join(format!("tests/golden/{sf}/q6.csv"));
@@ -142,4 +270,33 @@ async fn q6_on_three_workers_matches_duckdb() {
         assert_eq!(tasks_per_stage(&output), [3, 1], "{sf}");
         assert_eq!(cluster.tasks_per_worker(), [2, 1, 1], "{sf}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn q3_on_three_workers_matches_duckdb() {
+    let dir = repo_root().join("data").join("sf0.01");
+    if !dir.is_dir() {
+        eprintln!("skipping sf0.01: {} not found", dir.display());
+        return;
+    }
+    let catalog = Catalog::tpch(&dir, Format::Parquet).unwrap();
+    let sql = query_text("q3");
+    let logical = sql::plan_sql(&sql, &catalog).unwrap();
+    let schema = logical.plan().schema().unwrap();
+    let cluster = Cluster::start(catalog).await;
+    let (rows, report) = cluster.run(&sql).await.unwrap();
+    let golden = repo_root()
+        .join("tests")
+        .join("golden")
+        .join("sf0.01")
+        .join("q3.csv");
+    compare(&rows, &read_golden(&golden, &schema).unwrap()).unwrap();
+    assert!(report.stages.iter().any(|stage| stage.tasks.len() == 3));
+    assert!(cluster.tasks_per_worker().iter().all(|count| *count > 0));
+    assert!(
+        cluster
+            .workers
+            .iter()
+            .all(|worker| worker.outputs_held() == 0)
+    );
 }

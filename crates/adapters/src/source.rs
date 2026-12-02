@@ -3,7 +3,7 @@
 use std::fmt;
 
 use arrow::record_batch::RecordBatch;
-use common::{Convention, Schema};
+use common::{Convention, PhysicalPlan, Schema};
 
 use crate::error::{AdapterError, Result};
 
@@ -45,6 +45,16 @@ pub trait TableSource: Send + Sync + fmt::Debug {
     /// strictly increasing order; `None` reads all columns. The batches contain exactly the
     /// requested columns, in that order.
     fn scan(&self, partition: usize, projection: Option<&[usize]>) -> Result<BatchIter>;
+
+    /// Execute a supported single-table plan at the source, or return `None` to use
+    /// the local operators. A supported plan that fails must return an error.
+    fn try_execute_plan(
+        &self,
+        _partition: usize,
+        _plan: &PhysicalPlan,
+    ) -> Result<Option<BatchIter>> {
+        Ok(None)
+    }
 }
 
 /// Checks that `partition` exists for a table with `count` partitions.

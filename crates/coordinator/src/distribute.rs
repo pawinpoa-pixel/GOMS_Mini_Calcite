@@ -1,4 +1,4 @@
-//! A temporary, hand-written way to run an aggregate on several workers.
+//! Temporary, hand-written distributed plans for aggregates and equijoins.
 //!
 //! Until the Volcano planner places Exchanges by cost (stages 7 to 9), this is the only
 //! source of distributed plans: an aggregate over one table, such as TPC-H Q6, becomes
@@ -10,7 +10,8 @@
 //!       ...
 //! ```
 //!
-//! Every other plan is returned unchanged and runs as a single task.
+//! Equijoins without residual filters shuffle both inputs by their join keys, then gather
+//! the joined rows for the parent. More advanced exchange placement belongs in stage 9.
 
 use common::{AggregateCall, AggregateFunction, AggregateMode, Distribution, PhysicalPlan};
 
@@ -26,11 +27,34 @@ pub fn distribute(plan: &PhysicalPlan) -> PhysicalPlan {
         } if is_scan_pipeline(input) && aggs.iter().all(|a| a.func != AggregateFunction::Avg) => {
             split(input, group_by, aggs)
         }
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            left_keys,
+            right_keys,
+            filter: None,
+        } if !left_keys.is_empty() && left_keys.len() == right_keys.len() => {
+            let join = PhysicalPlan::HashJoin {
+                left: Box::new(exchange(
+                    distribute(left),
+                    Distribution::Hash(left_keys.clone()),
+                )),
+                right: Box::new(exchange(
+                    distribute(right),
+                    Distribution::Hash(right_keys.clone()),
+                )),
+                left_keys: left_keys.clone(),
+                right_keys: right_keys.clone(),
+                filter: None,
+            };
+            exchange(join, Distribution::Singleton)
+        }
         // Look through the operators that usually sit above an aggregate.
         PhysicalPlan::Project { input, .. }
         | PhysicalPlan::Filter { input, .. }
         | PhysicalPlan::Sort { input, .. }
         | PhysicalPlan::TopN { input, .. }
+        | PhysicalPlan::HashAggregate { input, .. }
         | PhysicalPlan::Limit { input, .. } => {
             let mut plan = plan.clone();
             let distributed = distribute(input);
@@ -38,6 +62,13 @@ pub fn distribute(plan: &PhysicalPlan) -> PhysicalPlan {
             plan
         }
         _ => plan.clone(),
+    }
+}
+
+fn exchange(input: PhysicalPlan, distribution: Distribution) -> PhysicalPlan {
+    PhysicalPlan::Exchange {
+        input: Box::new(input),
+        distribution,
     }
 }
 
@@ -82,6 +113,7 @@ fn set_input(plan: &mut PhysicalPlan, new_input: PhysicalPlan) {
     | PhysicalPlan::Filter { input, .. }
     | PhysicalPlan::Sort { input, .. }
     | PhysicalPlan::TopN { input, .. }
+    | PhysicalPlan::HashAggregate { input, .. }
     | PhysicalPlan::Limit { input, .. } = plan
     {
         **input = new_input;
@@ -143,11 +175,21 @@ mod tests {
     fn leaves_other_plans_alone() {
         for sql in [
             "SELECT avg(l_tax) AS a FROM lineitem",
-            "SELECT count(*) AS n FROM nation JOIN region ON n_regionkey = r_regionkey",
             "SELECT l_tax FROM lineitem LIMIT 3",
         ] {
             let plan = physical(sql);
             assert_eq!(distribute(&plan), plan, "{sql}");
         }
+    }
+
+    #[test]
+    fn equijoins_get_hash_shuffles_and_a_gather() {
+        let plan =
+            physical("SELECT count(*) AS n FROM nation JOIN region ON n_regionkey = r_regionkey");
+        let distributed = distribute(&plan);
+        assert_eq!(distributed.schema().unwrap(), plan.schema().unwrap());
+        let explain = distributed.explain();
+        assert_eq!(explain.matches("Exchange(distribution=[hash").count(), 2);
+        assert!(explain.contains("Exchange(distribution=[singleton])"));
     }
 }

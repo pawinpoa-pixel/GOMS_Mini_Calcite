@@ -16,3 +16,6 @@ pub use catalog::{Catalog, Format};
 
 pub mod mem_table;
 pub use mem_table::MemTable;
+
+pub mod postgres_table;
+pub use postgres_table::PostgresTable;

@@ -3,4 +3,5 @@
 
 mod cluster;
 mod golden;
+mod postgres;
 mod sql_end_to_end;

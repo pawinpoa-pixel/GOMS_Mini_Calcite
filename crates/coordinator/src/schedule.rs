@@ -8,8 +8,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use adapters::Catalog;
-use common::PhysicalPlan;
-use common::task::{StageOutput, TaskRequest, TaskResponse, output_path};
+use common::task::{HashPartitioning, StageOutput, TaskRequest, TaskResponse, output_path};
+use common::{Distribution, PhysicalPlan};
 use sql::{PlannedStatement, plan_sql};
 use tokio::task::JoinSet;
 
@@ -91,6 +91,9 @@ impl Coordinator {
                     let n = self.catalog.get(table)?.partitions();
                     format!("{n} tasks, one per partition of {table}")
                 }
+                Parallelism::PerBucket => {
+                    format!("{} tasks, one per hash bucket", self.workers.len())
+                }
             };
             text.push_str(&format!("\nStage {} ({tasks}):\n", stage.id));
             for line in stage.plan.explain().lines() {
@@ -122,7 +125,7 @@ impl Coordinator {
         let mut outputs: Vec<StageOutput> = Vec::new();
         let mut reports = Vec::new();
         for stage in &stages {
-            let report = self.run_stage(query, stage, &outputs).await?;
+            let report = self.run_stage(query, stage, &stages, &outputs).await?;
             outputs.push(StageOutput {
                 stage: stage.id,
                 urls: report
@@ -151,6 +154,7 @@ impl Coordinator {
         &self,
         query: u64,
         stage: &Stage,
+        stages: &[Stage],
         outputs: &[StageOutput],
     ) -> Result<StageReport> {
         let partitions: Vec<Option<usize>> = match &stage.parallelism {
@@ -158,18 +162,51 @@ impl Coordinator {
             Parallelism::PerPartition { table } => (0..self.catalog.get(table)?.partitions())
                 .map(Some)
                 .collect(),
+            Parallelism::PerBucket => vec![None; self.workers.len()],
         };
-        let inputs: Vec<StageOutput> = stage.inputs.iter().map(|&id| outputs[id].clone()).collect();
         let mut running = JoinSet::new();
         for (task, &partition) in partitions.iter().enumerate() {
             let worker = self.workers[task % self.workers.len()].clone();
+            let inputs: Vec<StageOutput> = stage
+                .inputs
+                .iter()
+                .map(|&id| {
+                    let source = &outputs[id];
+                    let urls = match &stages[id].output {
+                        Distribution::Hash(_) => {
+                            let buckets: Vec<usize> = match stage.parallelism {
+                                Parallelism::PerBucket => vec![task],
+                                _ => (0..self.workers.len()).collect(),
+                            };
+                            source
+                                .urls
+                                .iter()
+                                .flat_map(|url| {
+                                    buckets
+                                        .iter()
+                                        .map(move |bucket| format!("{url}/buckets/{bucket}"))
+                                })
+                                .collect()
+                        }
+                        _ => source.urls.clone(),
+                    };
+                    StageOutput { stage: id, urls }
+                })
+                .collect();
             let request = TaskRequest {
                 query,
                 stage: stage.id,
                 task,
                 plan: stage.plan.clone(),
                 partition,
-                inputs: inputs.clone(),
+                output_partitioning: match &stage.output {
+                    Distribution::Hash(keys) => Some(HashPartitioning {
+                        keys: keys.clone(),
+                        buckets: self.workers.len(),
+                    }),
+                    _ => None,
+                },
+                inputs,
             };
             let client = self.client.clone();
             running.spawn(async move {

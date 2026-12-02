@@ -10,4 +10,5 @@ pub use error::{ExecError, Result};
 pub mod execute;
 pub mod ipc;
 pub mod ops;
+pub mod partition;
 pub use execute::{collect, execute};

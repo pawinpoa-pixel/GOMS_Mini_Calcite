@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::csv_table::CsvTable;
 use crate::error::{AdapterError, Result};
 use crate::parquet_table::ParquetTable;
+use crate::postgres_table::PostgresTable;
 use crate::source::TableSource;
 use crate::tpch;
 
@@ -93,6 +94,17 @@ impl Catalog {
                 }
             };
             catalog.register(source);
+        }
+        Ok(catalog)
+    }
+
+    /// TPC-H tables in the PostgreSQL `public` schema.
+    pub fn tpch_postgres(connection: &str) -> Result<Catalog> {
+        let mut catalog = Catalog::new();
+        for table in tpch::TABLES {
+            let schema = tpch::schema(table).expect("TPC-H table");
+            let source = PostgresTable::try_new(table, "public", table, schema, connection)?;
+            catalog.register(Arc::new(source));
         }
         Ok(catalog)
     }

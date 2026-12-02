@@ -52,6 +52,7 @@ mod tests {
                     task: 0,
                     plan: stage.plan,
                     partition: Some(2),
+                    output_partitioning: None,
                     inputs: vec![StageOutput {
                         stage: 0,
                         urls: vec!["http://127.0.0.1:7001/x".into()],

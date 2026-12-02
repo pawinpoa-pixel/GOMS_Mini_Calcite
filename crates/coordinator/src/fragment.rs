@@ -5,7 +5,7 @@
 //! children first, so running them in order means every input is ready when it is read.
 //! The last stage is the root of the query.
 
-use common::{Distribution, PhysicalPlan};
+use common::{Distribution, Expr, PhysicalPlan};
 
 use crate::error::{CoordinatorError, Result};
 
@@ -16,6 +16,8 @@ pub struct Stage {
     /// The stages whose output this one reads.
     pub inputs: Vec<usize>,
     pub parallelism: Parallelism,
+    /// How this stage's output is delivered to its parent.
+    pub output: Distribution,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,12 +27,15 @@ pub enum Parallelism {
     /// One task per partition of `table`, read by the stage's only Scan. The outputs of
     /// all tasks together are the stage's output.
     PerPartition { table: String },
+    /// One task per hash bucket.
+    PerBucket,
 }
 
 pub fn fragment(plan: &PhysicalPlan) -> Result<Vec<Stage>> {
+    plan.schema()?;
     let mut stages = Vec::new();
     let root = cut(plan, &mut stages)?;
-    push_stage(root, true, &mut stages)?;
+    push_stage(root, true, Distribution::Singleton, &mut stages)?;
     Ok(stages)
 }
 
@@ -41,15 +46,16 @@ fn cut(plan: &PhysicalPlan, stages: &mut Vec<Stage>) -> Result<PhysicalPlan> {
         distribution,
     } = plan
     {
-        if *distribution != Distribution::Singleton {
+        if matches!(distribution, Distribution::Any)
+            || matches!(distribution, Distribution::Hash(keys) if keys.is_empty())
+        {
             return Err(CoordinatorError::Unsupported(format!(
-                "Exchange with distribution {distribution} (only gathering to one place, \
-                 distribution singleton, is supported so far)"
+                "Exchange with distribution {distribution}"
             )));
         }
         let below = cut(input, stages)?;
         let schema = below.schema()?;
-        let stage = push_stage(below, false, stages)?;
+        let stage = push_stage(below, false, distribution.clone(), stages)?;
         return Ok(PhysicalPlan::StageInput { stage, schema });
     }
     let inputs = plan
@@ -60,7 +66,12 @@ fn cut(plan: &PhysicalPlan, stages: &mut Vec<Stage>) -> Result<PhysicalPlan> {
     Ok(with_inputs(plan, inputs))
 }
 
-fn push_stage(plan: PhysicalPlan, is_root: bool, stages: &mut Vec<Stage>) -> Result<usize> {
+fn push_stage(
+    plan: PhysicalPlan,
+    is_root: bool,
+    output: Distribution,
+    stages: &mut Vec<Stage>,
+) -> Result<usize> {
     let mut tables = Vec::new();
     let mut inputs = Vec::new();
     visit(&plan, &mut |node| match node {
@@ -72,7 +83,36 @@ fn push_stage(plan: PhysicalPlan, is_root: bool, stages: &mut Vec<Stage>) -> Res
     // stage below an Exchange can split its work by partition only if it has one Scan:
     // partition i of one input does not join with partition i of another, even of the
     // same table.
+    let has_hash = inputs
+        .iter()
+        .any(|&id| matches!(stages[id].output, Distribution::Hash(_)));
+    if !is_root && has_hash && !tables.is_empty() {
+        return Err(CoordinatorError::Unsupported(
+            "a bucketed stage that also scans a table".into(),
+        ));
+    }
+    if !is_root
+        && !tables.is_empty()
+        && inputs
+            .iter()
+            .any(|&id| stages[id].output != Distribution::Broadcast)
+    {
+        return Err(CoordinatorError::Unsupported(
+            "a partitioned scan stage with a non-broadcast input".into(),
+        ));
+    }
+    if !is_root
+        && has_hash
+        && inputs
+            .iter()
+            .any(|&id| stages[id].output == Distribution::Singleton)
+    {
+        return Err(CoordinatorError::Unsupported(
+            "a bucketed stage with a singleton input".into(),
+        ));
+    }
     let parallelism = match tables.as_slice() {
+        [] if !is_root && has_hash => Parallelism::PerBucket,
         [table] if !is_root => Parallelism::PerPartition {
             table: table.clone(),
         },
@@ -84,14 +124,96 @@ fn push_stage(plan: PhysicalPlan, is_root: bool, stages: &mut Vec<Stage>) -> Res
         }
         _ => Parallelism::Single,
     };
+    if parallelism == Parallelism::PerBucket
+        && !matches!(bucket_distribution(&plan, stages)?, Distribution::Hash(_))
+    {
+        return Err(CoordinatorError::Unsupported(
+            "a bucketed stage without partitioned output".into(),
+        ));
+    }
     let id = stages.len();
     stages.push(Stage {
         id,
         plan,
         inputs,
         parallelism,
+        output,
     });
     Ok(id)
+}
+
+fn bucket_distribution(plan: &PhysicalPlan, stages: &[Stage]) -> Result<Distribution> {
+    let unsupported = || CoordinatorError::Unsupported("unsafe bucketed stage".into());
+    match plan {
+        PhysicalPlan::StageInput { stage, .. } => Ok(stages[*stage].output.clone()),
+        PhysicalPlan::Filter { input, .. } => bucket_distribution(input, stages),
+        PhysicalPlan::Project { input, exprs, .. } => match bucket_distribution(input, stages)? {
+            Distribution::Hash(keys) => {
+                let projected = keys
+                    .iter()
+                    .map(|key| {
+                        exprs
+                            .iter()
+                            .position(|expr| *expr == Expr::InputRef(*key))
+                            .ok_or_else(unsupported)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Distribution::Hash(projected))
+            }
+            distribution => Ok(distribution),
+        },
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            left_keys,
+            right_keys,
+            ..
+        } => {
+            let left_dist = bucket_distribution(left, stages)?;
+            let right_dist = bucket_distribution(right, stages)?;
+            match (left_dist, right_dist) {
+                (Distribution::Hash(l), Distribution::Hash(r))
+                    if l == *left_keys && r == *right_keys && !l.is_empty() =>
+                {
+                    let left_schema = left.schema()?;
+                    let right_schema = right.schema()?;
+                    if l.iter().zip(&r).any(|(&a, &b)| {
+                        left_schema.fields()[a].data_type != right_schema.fields()[b].data_type
+                    }) {
+                        return Err(unsupported());
+                    }
+                    Ok(Distribution::Hash(l))
+                }
+                (Distribution::Hash(keys), Distribution::Broadcast) => Ok(Distribution::Hash(keys)),
+                (Distribution::Broadcast, Distribution::Hash(keys)) => {
+                    let offset = left.schema()?.len();
+                    Ok(Distribution::Hash(
+                        keys.into_iter().map(|key| key + offset).collect(),
+                    ))
+                }
+                (Distribution::Broadcast, Distribution::Broadcast) => Ok(Distribution::Broadcast),
+                _ => Err(unsupported()),
+            }
+        }
+        PhysicalPlan::HashAggregate {
+            input, group_by, ..
+        } => match bucket_distribution(input, stages)? {
+            Distribution::Hash(keys) => {
+                let grouped = keys
+                    .iter()
+                    .map(|key| {
+                        group_by
+                            .iter()
+                            .position(|group| group == key)
+                            .ok_or_else(unsupported)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Distribution::Hash(grouped))
+            }
+            _ => Err(unsupported()),
+        },
+        _ => Err(unsupported()),
+    }
 }
 
 fn visit(plan: &PhysicalPlan, f: &mut impl FnMut(&PhysicalPlan)) {
@@ -191,8 +313,8 @@ mod tests {
 
     #[test]
     fn unsupported_exchanges_and_stages_are_rejected() {
-        let hash = exchange(scan("t"), Distribution::Hash(vec![0]));
-        assert!(fragment(&limit(hash)).is_err());
+        let any = exchange(scan("t"), Distribution::Any);
+        assert!(fragment(&limit(any)).is_err());
         let join = PhysicalPlan::HashJoin {
             left: Box::new(scan("a")),
             right: Box::new(scan("b")),
@@ -203,5 +325,32 @@ mod tests {
         assert!(fragment(&limit(exchange(join.clone(), Distribution::Singleton))).is_err());
         // At the root, a join over two tables is fine: it reads all of both.
         assert_eq!(fragment(&join).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bucketed_join_and_aggregate_require_compatible_keys() {
+        let scan_two = || PhysicalPlan::Scan {
+            table: "t".into(),
+            schema: Schema::new(vec![
+                Field::new("x", DataType::Int64),
+                Field::new("y", DataType::Int64),
+            ]),
+        };
+        let shuffled = |key| exchange(scan_two(), Distribution::Hash(vec![key]));
+        let join = PhysicalPlan::HashJoin {
+            left: Box::new(shuffled(0)),
+            right: Box::new(shuffled(1)),
+            left_keys: vec![0],
+            right_keys: vec![0],
+            filter: None,
+        };
+        assert!(fragment(&exchange(join, Distribution::Singleton)).is_err());
+        let aggregate = PhysicalPlan::HashAggregate {
+            input: Box::new(shuffled(0)),
+            group_by: vec![1],
+            aggs: vec![],
+            mode: common::AggregateMode::Single,
+        };
+        assert!(fragment(&exchange(aggregate, Distribution::Singleton)).is_err());
     }
 }

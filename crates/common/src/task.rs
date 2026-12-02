@@ -20,8 +20,17 @@ pub struct TaskRequest {
     pub plan: PhysicalPlan,
     /// The partition of the scanned table to read, or `None` for all of them.
     pub partition: Option<usize>,
+    /// Partition this task's output for a hash exchange, if required.
+    pub output_partitioning: Option<HashPartitioning>,
     /// Where to fetch the output of every stage that the plan reads with `StageInput`.
     pub inputs: Vec<StageOutput>,
+}
+
+/// Hash exchange output parameters shared by every producer task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HashPartitioning {
+    pub keys: Vec<usize>,
+    pub buckets: usize,
 }
 
 /// The output of a finished stage: one URL per task, each serving an Arrow IPC stream.
@@ -39,4 +48,9 @@ pub struct TaskResponse {
 /// The path, on the worker that ran it, where a task's output is served.
 pub fn output_path(query: u64, stage: usize, task: usize) -> String {
     format!("/queries/{query}/stages/{stage}/tasks/{task}/output")
+}
+
+/// Path for one bucket of a hash-partitioned task output.
+pub fn bucket_path(query: u64, stage: usize, task: usize, bucket: usize) -> String {
+    format!("{}/buckets/{bucket}", output_path(query, stage, task))
 }

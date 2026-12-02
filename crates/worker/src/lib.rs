@@ -24,8 +24,8 @@ use common::task::{ARROW_STREAM, TaskRequest, TaskResponse};
 use exec::{ExecContext, ExecError, execute, ipc};
 use thiserror::Error;
 
-/// (query, stage, task)
-type TaskKey = (u64, usize, usize);
+/// (query, stage, task, optional hash bucket)
+type TaskKey = (u64, usize, usize, Option<usize>);
 
 pub struct Worker {
     catalog: Catalog,
@@ -83,19 +83,40 @@ impl Worker {
         }
         // Executing is CPU work, so it runs on a thread where blocking is allowed.
         let plan = request.plan;
-        let run = move || -> Result<(Vec<u8>, usize), ExecError> {
+        let partitioning = request.output_partitioning;
+        let run = move || -> Result<(Vec<Vec<u8>>, usize, bool), ExecError> {
             let batches = execute(&plan, &ctx)?;
             let rows = batches.iter().map(|b| b.num_rows()).sum();
-            Ok((ipc::encode(&plan.schema()?.to_arrow(), &batches)?, rows))
+            let schema = plan.schema()?.to_arrow();
+            if let Some(partitioning) = partitioning {
+                let buckets = exec::partition::hash_partition(
+                    &schema,
+                    &batches,
+                    &partitioning.keys,
+                    partitioning.buckets,
+                )?;
+                let outputs = buckets
+                    .iter()
+                    .map(|bucket| ipc::encode(&schema, bucket))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((outputs, rows, true))
+            } else {
+                Ok((vec![ipc::encode(&schema, &batches)?], rows, false))
+            }
         };
-        let (output, rows) = tokio::task::spawn_blocking(run)
+        let (outputs, rows, partitioned) = tokio::task::spawn_blocking(run)
             .await
             .expect("task execution panicked")?;
-        let key = (request.query, request.stage, request.task);
-        self.outputs
-            .lock()
-            .unwrap()
-            .insert(key, Bytes::from(output));
+        let mut stored = self.outputs.lock().unwrap();
+        for (bucket, output) in outputs.into_iter().enumerate() {
+            let key = (
+                request.query,
+                request.stage,
+                request.task,
+                partitioned.then_some(bucket),
+            );
+            stored.insert(key, Bytes::from(output));
+        }
         self.tasks_run.fetch_add(1, Ordering::Relaxed);
         Ok(TaskResponse { rows })
     }
@@ -121,6 +142,10 @@ pub fn router(worker: Arc<Worker>) -> Router {
             "/queries/{query}/stages/{stage}/tasks/{task}/output",
             get(output),
         )
+        .route(
+            "/queries/{query}/stages/{stage}/tasks/{task}/output/buckets/{bucket}",
+            get(bucket),
+        )
         .route("/queries/{query}", delete(forget_query))
         .route("/health", get(|| async { "ok" }))
         .with_state(worker)
@@ -133,7 +158,21 @@ async fn run_task(
     Ok(Json(worker.run_task(request).await?))
 }
 
-async fn output(State(worker): State<Arc<Worker>>, Path(key): Path<TaskKey>) -> Response {
+async fn output(
+    State(worker): State<Arc<Worker>>,
+    Path((query, stage, task)): Path<(u64, usize, usize)>,
+) -> Response {
+    serve_output(&worker, (query, stage, task, None))
+}
+
+async fn bucket(
+    State(worker): State<Arc<Worker>>,
+    Path((query, stage, task, bucket)): Path<(u64, usize, usize, usize)>,
+) -> Response {
+    serve_output(&worker, (query, stage, task, Some(bucket)))
+}
+
+fn serve_output(worker: &Worker, key: TaskKey) -> Response {
     match worker.outputs.lock().unwrap().get(&key) {
         Some(bytes) => ([(header::CONTENT_TYPE, ARROW_STREAM)], bytes.clone()).into_response(),
         None => (StatusCode::NOT_FOUND, "no such task output").into_response(),

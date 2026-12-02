@@ -19,6 +19,9 @@ use crate::ops::{filter, limit, project, scan, sort};
 /// be none at all if the result is empty.
 pub fn execute(plan: &PhysicalPlan, ctx: &ExecContext) -> Result<Vec<RecordBatch>> {
     let schema = plan.schema()?.to_arrow();
+    if let Some(batches) = try_source_plan(plan, ctx)? {
+        return Ok(batches);
+    }
     let run = |input: &PhysicalPlan| execute(input, ctx);
     Ok(match plan {
         PhysicalPlan::Scan { table, schema } => scan::scan(ctx, table, schema)?,
@@ -70,6 +73,35 @@ pub fn execute(plan: &PhysicalPlan, ctx: &ExecContext) -> Result<Vec<RecordBatch
             None => return Err(ExecError::MissingStageInput(*stage)),
         },
     })
+}
+
+fn try_source_plan(plan: &PhysicalPlan, ctx: &ExecContext) -> Result<Option<Vec<RecordBatch>>> {
+    fn scan(plan: &PhysicalPlan) -> Option<&str> {
+        match plan {
+            PhysicalPlan::Scan { table, .. } => Some(table),
+            PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::Project { input, .. }
+            | PhysicalPlan::HashAggregate { input, .. } => scan(input),
+            _ => None,
+        }
+    }
+    if matches!(plan, PhysicalPlan::Scan { .. }) {
+        return Ok(None);
+    }
+    let Some(table) = scan(plan) else {
+        return Ok(None);
+    };
+    let source = ctx.catalog().get(table)?;
+    // A pushed aggregate must see the whole source partition. Other sources can opt in
+    // only when they have one partition, so global aggregation remains correct.
+    if source.partitions() != 1 {
+        return Ok(None);
+    }
+    let partition = ctx.partition().unwrap_or(0);
+    match source.try_execute_plan(partition, plan)? {
+        Some(batches) => Ok(Some(batches.collect::<adapters::Result<Vec<_>>>()?)),
+        None => Ok(None),
+    }
 }
 
 /// Runs `plan` and returns its whole output as one batch, which has the plan's columns

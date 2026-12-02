@@ -21,6 +21,9 @@ pub enum AdapterError {
     #[error("parquet error: {0}")]
     Parquet(#[from] ParquetError),
 
+    #[error("postgres error: {0}")]
+    Postgres(#[from] postgres::Error),
+
     #[error(transparent)]
     Common(#[from] CommonError),
 
