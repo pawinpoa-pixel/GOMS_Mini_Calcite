@@ -44,6 +44,10 @@ struct Args {
     #[arg(long)]
     no_optimize: bool,
 
+    /// Use the experimental local cost-based planner
+    #[arg(long, conflicts_with = "coordinator")]
+    volcano: bool,
+
     /// Send the query to the coordinator at this URL (for example http://127.0.0.1:7000)
     /// instead of running it here. The coordinator chooses the data, so --data and
     /// --format are ignored.
@@ -83,7 +87,17 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         Some(optimizer::optimize(logical)?)
     };
     let chosen = optimized.as_ref().map_or(logical, |o| &o.plan);
-    let physical = optimizer::to_physical(chosen)?;
+    let (physical, estimated_cost) = if args.volcano {
+        let best = optimizer::volcano::plan(chosen, &|table| {
+            catalog
+                .get(table)
+                .map(|source| source.statistics().row_count)
+                .map_err(|error| common::CommonError::InvalidPlan(error.to_string()))
+        })?;
+        (best.plan, Some(best.estimate.cost.total()))
+    } else {
+        (optimizer::to_physical(chosen)?, None)
+    };
     if let PlannedStatement::Explain(_) = &statement {
         println!("Logical plan:\n{logical}");
         if let Some(optimized) = &optimized {
@@ -95,6 +109,9 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             println!("Optimized logical plan:\n{}", optimized.plan);
         }
         println!("Physical plan:\n{physical}");
+        if let Some(cost) = estimated_cost {
+            println!("Estimated cost: {cost:.2}");
+        }
         return Ok(());
     }
 

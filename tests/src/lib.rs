@@ -39,6 +39,8 @@ pub enum Planning {
     Naive,
     /// The plan after the default rule program.
     Optimized,
+    /// The plan after rewrites and local cost-based search.
+    Volcano,
 }
 
 /// Plans and runs `sql` locally: parse and validate, optionally optimize, translate to a
@@ -55,9 +57,19 @@ pub fn run_sql_with(
     let statement = sql::plan_sql(sql, catalog)?;
     let logical = match planning {
         Planning::Naive => statement.plan().clone(),
-        Planning::Optimized => optimizer::optimize(statement.plan())?.plan,
+        Planning::Optimized | Planning::Volcano => optimizer::optimize(statement.plan())?.plan,
     };
-    let physical = optimizer::to_physical(&logical)?;
+    let physical = if planning == Planning::Volcano {
+        optimizer::volcano::plan(&logical, &|table| {
+            catalog
+                .get(table)
+                .map(|source| source.statistics().row_count)
+                .map_err(|error| common::CommonError::InvalidPlan(error.to_string()))
+        })?
+        .plan
+    } else {
+        optimizer::to_physical(&logical)?
+    };
     let schema = physical.schema()?;
     let batch = collect(&physical, &ExecContext::new(catalog.clone()))?;
     Ok((batch, schema))

@@ -11,6 +11,118 @@ use common::{DataType, Field, Schema};
 use exec::scalar::value_at;
 use tpch_tests::run_sql;
 
+#[test]
+fn reordered_three_way_join_matches_baseline_with_nulls_and_duplicates() {
+    use common::{BinaryOp, Expr, LogicalPlan, SortKey};
+    use exec::{ExecContext, collect};
+
+    let mut catalog = Catalog::new();
+    let scan = |name: &str| {
+        LogicalPlan::scan(
+            name,
+            Schema::new(vec![Field::qualified(name, "id", DataType::Int64)]),
+        )
+    };
+    for (name, values) in [
+        ("a", vec![Some(1), Some(1), Some(2), None]),
+        ("b", vec![Some(1), Some(2), None]),
+        ("c", vec![Some(1), None]),
+    ] {
+        let schema = scan(name).schema().unwrap();
+        let batch =
+            RecordBatch::try_new(schema.to_arrow(), vec![Arc::new(Int64Array::from(values))])
+                .unwrap();
+        catalog.register(Arc::new(
+            MemTable::try_new(name, schema, vec![vec![batch]]).unwrap(),
+        ));
+    }
+    let eq = |a, b| Expr::binary(BinaryOp::Eq, Expr::col(a), Expr::col(b));
+    let logical = scan("a")
+        .join(scan("b"), eq(0, 1))
+        .join(scan("c"), eq(1, 2))
+        .sort(vec![SortKey::asc(0), SortKey::asc(1), SortKey::asc(2)]);
+    // Chosen estimates deliberately favor joining b and c first.
+    let rows = |name: &str| Ok(if name == "c" { 1 } else { 1000 });
+    let naive = optimizer::to_physical(&logical).unwrap();
+    let chosen = optimizer::volcano::plan(&logical, &rows).unwrap();
+    assert!(
+        chosen.estimate.cost.total()
+            < optimizer::cost::estimate(&naive, &rows)
+                .unwrap()
+                .cost
+                .total()
+    );
+    let context = ExecContext::new(catalog);
+    let expected = collect(&naive, &context).unwrap();
+    let actual = collect(&chosen.plan, &context).unwrap();
+    assert_eq!(expected.num_rows(), 2);
+    tpch_tests::compare(&actual, &expected).unwrap();
+}
+
+#[test]
+fn non_adjacent_join_order_preserves_columns_and_rows() {
+    use common::{BinaryOp, Expr, LogicalPlan, SortKey};
+    use exec::{ExecContext, collect};
+
+    let mut catalog = Catalog::new();
+    let mut plans = Vec::new();
+    for (name, keys, values) in [
+        (
+            "a",
+            vec![Some(1), Some(1), Some(2), None],
+            vec![10, 10, 20, 30],
+        ),
+        (
+            "b",
+            vec![Some(1), Some(1), Some(2), None],
+            vec![10, 99, 12, 13],
+        ),
+        ("c", vec![Some(1), Some(2), None], vec![10, 99, 30]),
+    ] {
+        let schema = Schema::new(vec![
+            Field::qualified(name, "key", DataType::Int64),
+            Field::qualified(name, "value", DataType::Int64),
+        ]);
+        let batch = RecordBatch::try_new(
+            schema.to_arrow(),
+            vec![
+                Arc::new(Int64Array::from(keys)),
+                Arc::new(Int64Array::from(values)),
+            ],
+        )
+        .unwrap();
+        catalog.register(Arc::new(
+            MemTable::try_new(name, schema.clone(), vec![vec![batch]]).unwrap(),
+        ));
+        plans.push(LogicalPlan::scan(name, schema));
+    }
+    let eq = |a, b| Expr::binary(BinaryOp::Eq, Expr::col(a), Expr::col(b));
+    let logical = plans[0]
+        .clone()
+        .join(plans[1].clone(), eq(0, 2))
+        .join(
+            plans[2].clone(),
+            Expr::and(Expr::and(eq(0, 4), eq(1, 5)), eq(3, 5)),
+        )
+        .sort(vec![SortKey::asc(0), SortKey::asc(1)]);
+    let rows = |name: &str| Ok(if name == "c" { 1 } else { 1000 });
+    let naive = optimizer::to_physical(&logical).unwrap();
+    let chosen = optimizer::volcano::plan(&logical, &rows).unwrap();
+    assert!(
+        chosen.estimate.cost.total()
+            < optimizer::cost::estimate(&naive, &rows)
+                .unwrap()
+                .cost
+                .total()
+    );
+    assert_eq!(chosen.plan.schema().unwrap(), logical.schema().unwrap());
+    let context = ExecContext::new(catalog);
+    let expected = collect(&naive, &context).unwrap();
+    let actual = collect(&chosen.plan, &context).unwrap();
+    assert_eq!(expected.num_rows(), 2);
+    tpch_tests::compare(&actual, &expected).unwrap();
+}
+
 fn catalog() -> Catalog {
     let orders = Schema::new(vec![
         Field::qualified("orders", "o_id", DataType::Int64),

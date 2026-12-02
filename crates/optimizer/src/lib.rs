@@ -3,6 +3,9 @@
 pub mod naive;
 pub use naive::to_physical;
 
+pub mod cost;
+pub mod volcano;
+
 pub mod hep;
 pub mod rule;
 pub use hep::{HepPlanner, HepProgram, Optimized, Phase};

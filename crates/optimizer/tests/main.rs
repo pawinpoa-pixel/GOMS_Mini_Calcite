@@ -4,3 +4,4 @@
 
 mod rules;
 mod tpch_optimized;
+mod volcano;
