@@ -4,9 +4,9 @@ A small, distributed, extensible query optimizer and engine written in Rust, bas
 Apache Calcite paper (Begoli et al., *Apache Calcite: A Foundational Framework for Optimized
 Query Processing Over Heterogeneous Data Sources*, SIGMOD 2018).
 
-It parses SQL, turns it into relational algebra, optimizes it with rewrite rules and a
-Volcano-style cost-based planner with traits, and runs the chosen plan on a coordinator and
-three workers.
+It parses SQL, turns it into relational algebra, optimizes it with rewrite rules or an
+experimental local Volcano-style cost-based planner, and can run queries on a coordinator
+and workers.
 
 ## Layout
 
@@ -14,8 +14,8 @@ three workers.
 | --- | --- |
 | `crates/common` | Data types, schemas, expressions, logical and physical plans, traits |
 | `crates/sql` | SQL parsing, catalog, validation, logical plan building |
-| `crates/optimizer` | Rewrite rules, rule-based planner, translation to physical plans (Volcano planner: stage 7) |
-| `crates/adapters` | `TableSource` trait; CSV, Parquet and in-memory tables (PostgreSQL: stage 8) |
+| `crates/optimizer` | Rewrite rules, local cost-based planner and physical plans |
+| `crates/adapters` | `TableSource` trait; CSV, Parquet, PostgreSQL and in-memory tables |
 | `crates/exec` | Physical operators over Arrow record batches, Arrow IPC |
 | `crates/coordinator` | Coordinator server: cuts plans into stages and schedules them on workers |
 | `crates/worker` | Worker server: runs tasks and serves their output |
@@ -27,23 +27,43 @@ three workers.
 ## Requirements
 
 - Rust (stable)
-- [DuckDB](https://duckdb.org) CLI, to generate TPC-H data and golden results
-- Docker, to run PostgreSQL
+- Bash and [DuckDB](https://duckdb.org) CLI, to generate TPC-H data and golden results
+- Docker with Compose, for PostgreSQL tests (not needed for the other tests)
 
 ## Build and test
 
-```sh
-cargo test
-```
-
-A full build of the tests, clippy and the release binaries takes about 1.7 GB in `target/`
-(mostly Arrow and Parquet, compiled once for debug and once for release); `cargo clean`
-frees it. The end-to-end TPC-H tests need generated data and are skipped without it:
+From the repository root, generate the small TPC-H dataset and DuckDB reference results,
+then run the tests:
 
 ```sh
 scripts/gen_tpch.sh 0.01
-scripts/gen_tpch.sh 0.1
+scripts/gen_golden.sh 0.01
+cargo test
 ```
+
+The generation script **replaces** `data/sf0.01`, and the golden script overwrites the
+corresponding files in `tests/golden/sf0.01`; review any changes before committing.
+The TPC-H tests skip a scale factor if its data is absent. Generate `0.1` as well to run
+those additional tests. On Windows, use WSL with Rust and DuckDB installed inside WSL:
+the committed generation scripts may not work with a Windows DuckDB executable in Git Bash.
+
+To check the stage 7 and 8 work specifically:
+
+```sh
+cargo test -p optimizer volcano -- --nocapture
+cargo test -p tpch-tests golden -- --nocapture
+cargo test -p tpch-tests cluster -- --nocapture
+```
+
+The golden tests compare local naive, rule-based and Volcano plans with DuckDB. The cluster
+tests exercise shuffle, broadcast and a hash-shuffled aggregate, and compare Q3 on three
+in-process workers with the SF 0.01 golden result. Check the output for `skipping`: a passing
+test can mean its required data was not present. PostgreSQL tests require the separate setup
+below.
+
+A full build of the tests, clippy and the release binaries takes about 1.7 GB in `target/`
+(mostly Arrow and Parquet, compiled once for debug and once for release); `cargo clean`
+frees it.
 
 ## Run a query
 
@@ -55,8 +75,14 @@ cargo cli "EXPLAIN SELECT * FROM region"
 
 `cargo cli` is an alias (in `.cargo/config.toml`) for `cargo run --release -p cli --`. Run
 `cargo cli --help` for the options, such as `--format csv` to read the CSV copy of the tables,
-or `--no-optimize` to run the plan without the rewrite rules. `EXPLAIN` shows the plan
-before and after optimization, the rules that fired, and the physical plan.
+or `--no-optimize` to run the plan without the rewrite rules. Add `--volcano` to use the
+local cost-based planner. `EXPLAIN` shows the plans, rules that fired and, with `--volcano`,
+the estimated cost:
+
+```sh
+cargo cli --volcano -f queries/q3.sql
+cargo cli --volcano "EXPLAIN SELECT * FROM region"
+```
 
 ## Run on three workers
 
@@ -74,10 +100,49 @@ Then send queries to the coordinator:
 
 ```sh
 cargo cli --coordinator http://127.0.0.1:7000 -f queries/q6.sql
-cargo cli --coordinator http://127.0.0.1:7000 "EXPLAIN $(cat queries/q6.sql)"
+cargo cli --coordinator http://127.0.0.1:7000 -f queries/q3.sql
+cargo cli --coordinator http://127.0.0.1:7000 "EXPLAIN SELECT * FROM region"
 ```
 
 The coordinator cuts the physical plan into stages at each Exchange and runs every stage's
-tasks on the workers, which exchange rows as Arrow IPC over HTTP. For now only an aggregate
-over a single table, such as Q6, is split across the workers (one task per Parquet
-partition, then one task that merges the results). Other queries run as a single task.
+tasks on the workers, which exchange rows as Arrow IPC over HTTP. Eligible equijoins use
+hash shuffles, and eligible single-table aggregates use partial and final aggregation.
+Broadcast exchanges are supported by explicit physical plans. The coordinator currently
+uses a temporary distributed rewrite, not Volcano-based exchange placement; unsupported
+plans may run on one worker.
+
+## PostgreSQL
+
+After generating SF 0.01 data, start and load the local Compose database:
+
+```sh
+docker compose up -d --wait postgres
+scripts/load_postgres.sh 0.01
+```
+
+**Warning:** the loader drops and recreates the TPC-H tables in the Compose PostgreSQL
+database, whose volume persists between runs. Use it only with a disposable local database.
+On Windows, run these Bash commands in WSL with Docker integration enabled.
+
+Set the connection strings below for the local development database defined in
+`docker-compose.yml`, then run the opt-in PostgreSQL tests and a local query:
+
+```sh
+export MINICALCITE_POSTGRES_URL='postgresql://minicalcite:minicalcite@127.0.0.1:5433/tpch'
+export MINICALCITE_TEST_POSTGRES_URL="$MINICALCITE_POSTGRES_URL"
+cargo test -p adapters -p tpch-tests postgres -- --nocapture
+cargo cli --postgres -f queries/q3.sql
+```
+
+The tests compare PostgreSQL Q3 and Q6 with Parquet and exercise supported pushdowns. They
+report a skip if the test URL is unset or the database is unreachable; authentication,
+schema and query errors fail. Use `--nocapture` and check for skip messages. For PowerShell,
+set the variables using `$env:MINICALCITE_POSTGRES_URL = '...'` and
+`$env:MINICALCITE_TEST_POSTGRES_URL = $env:MINICALCITE_POSTGRES_URL`.
+
+To query PostgreSQL through the cluster, set `MINICALCITE_POSTGRES_URL` in each worker
+and coordinator terminal and add `--postgres` to each of their startup commands above.
+The client uses `--coordinator` as before, without `--postgres`. All processes must use
+the same database. Supported comparisons, boolean expressions, projections, COUNT and
+integer/date/text MIN/MAX can run in PostgreSQL; unsupported expressions, SUM/AVG and
+floating-point grouping run locally. A PostgreSQL table has one scan partition.
