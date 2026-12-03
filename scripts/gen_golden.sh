@@ -10,7 +10,7 @@ set -euo pipefail
 SF="${1:-0.01}"
 TABLES=(region nation supplier customer part partsupp orders lineitem)
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && { pwd -W 2>/dev/null || pwd; })" # pwd -W: Windows path under Git Bash
 DATA="$ROOT/data/sf$SF/parquet"
 OUT="$ROOT/tests/golden/sf$SF"
 

@@ -15,7 +15,7 @@ SF="${1:-0.01}"
 PARTITIONS=3
 TABLES=(region nation supplier customer part partsupp orders lineitem)
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && { pwd -W 2>/dev/null || pwd; })" # pwd -W: Windows path under Git Bash
 OUT="$ROOT/data/sf$SF"
 
 command -v duckdb > /dev/null || { echo "error: duckdb CLI not found on PATH" >&2; exit 1; }
