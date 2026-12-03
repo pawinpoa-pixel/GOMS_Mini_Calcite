@@ -1,7 +1,8 @@
 //! The coordinator: plans each query, cuts it into stages and runs the stages on workers.
 //!
-//! A query goes SQL → logical plan → rewrite rules → physical plan → [`distribute`] →
-//! [`fragment`] into stages → [`Coordinator::run`], which sends every stage's tasks to the
+//! A query goes SQL → logical plan → rewrite rules → distributed physical plan (Volcano
+//! planner, with [`distribute`] as fallback) → [`fragment`] into stages →
+//! [`Coordinator::run`], which sends every stage's tasks to the
 //! workers and fetches the result of the last stage as Arrow IPC.
 
 pub mod client;

@@ -47,7 +47,7 @@ The TPC-H tests skip a scale factor if its data is absent. Generate `0.1` as wel
 those additional tests. On Windows, use WSL with Rust and DuckDB installed inside WSL:
 the committed generation scripts may not work with a Windows DuckDB executable in Git Bash.
 
-To check the stage 7 and 8 work specifically:
+To check the stage 7 and 8 work:
 
 ```sh
 cargo test -p optimizer volcano -- --nocapture
@@ -105,11 +105,14 @@ cargo cli --coordinator http://127.0.0.1:7000 "EXPLAIN SELECT * FROM region"
 ```
 
 The coordinator cuts the physical plan into stages at each Exchange and runs every stage's
-tasks on the workers, which exchange rows as Arrow IPC over HTTP. Eligible equijoins use
-hash shuffles, and eligible single-table aggregates use partial and final aggregation.
-Broadcast exchanges are supported by explicit physical plans. The coordinator currently
-uses a temporary distributed rewrite, not Volcano-based exchange placement; unsupported
-plans may run on one worker.
+tasks on the workers, which exchange rows as Arrow IPC over HTTP. The Volcano planner
+(`optimizer::volcano::plan_distributed`) chooses where rows move by cost: it picks hash
+shuffle, broadcast or gather for each join, splits aggregates into partial and final, and
+adds no Exchange or Sort where the required distribution or collation already holds.
+Changing table sizes flips a join between broadcast and shuffle. If its plan cannot be cut
+into stages, the coordinator falls back to the older hand-written rewrite. PostgreSQL
+scans are treated like any other single-partition scan; no separate convention converter
+is planned yet.
 
 ## PostgreSQL
 

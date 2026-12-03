@@ -1,7 +1,8 @@
-//! Temporary, hand-written distributed plans for aggregates and equijoins.
+//! Fallback distributed plans for aggregates and equijoins, hand-written.
 //!
-//! Until the Volcano planner places Exchanges by cost (stages 7 to 9), this is the only
-//! source of distributed plans: an aggregate over one table, such as TPC-H Q6, becomes
+//! The Volcano planner places Exchanges by cost (`optimizer::volcano::plan_distributed`);
+//! this rewrite is used only when its plan cannot be cut into stages. An aggregate over
+//! one table, such as TPC-H Q6, becomes
 //!
 //! ```text
 //! HashAggregate(mode=[final])         one task: merges the partial results

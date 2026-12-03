@@ -219,20 +219,21 @@ async fn an_aggregate_runs_one_partial_task_per_worker() {
                FROM sales GROUP BY region ORDER BY region";
     let (rows, output) = cluster.run(sql).await.unwrap();
     compare(&rows, &run_sql(sql, &sales()).unwrap().0).unwrap();
-    assert_eq!(tasks_per_stage(&output), [3, 1]);
-    // One partial task on each worker; the final task on the first.
-    assert_eq!(cluster.tasks_per_worker(), [2, 1, 1]);
+    assert_eq!(tasks_per_stage(&output), [3, 3, 1]);
+    // Partial tasks on every worker, a final task per hash bucket, and the gathering root.
+    assert_eq!(cluster.tasks_per_worker(), [3, 2, 2]);
     // The outputs are dropped when the query ends.
     assert!(cluster.workers.iter().all(|w| w.outputs_held() == 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn other_plans_run_as_one_task() {
+async fn avg_runs_on_hashed_groups() {
     let cluster = Cluster::start(sales()).await;
     let sql = "SELECT region, avg(price) AS mean FROM sales GROUP BY region ORDER BY region";
     let (rows, output) = cluster.run(sql).await.unwrap();
     compare(&rows, &run_sql(sql, &sales()).unwrap().0).unwrap();
-    assert_eq!(tasks_per_stage(&output), [1]);
+    // AVG cannot be merged from partial results, so the rows are shuffled by region.
+    assert_eq!(tasks_per_stage(&output), [3, 3, 1]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -270,6 +271,52 @@ async fn q6_on_three_workers_matches_duckdb() {
         assert_eq!(tasks_per_stage(&output), [3, 1], "{sf}");
         assert_eq!(cluster.tasks_per_worker(), [2, 1, 1], "{sf}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn planner_chosen_exchanges_match_duckdb_on_three_workers() {
+    let dir = repo_root().join("data").join("sf0.01");
+    if !dir.is_dir() {
+        eprintln!("skipping sf0.01: {} not found", dir.display());
+        return;
+    }
+    let catalog = Catalog::tpch(&dir, Format::Parquet).unwrap();
+    let cluster = Cluster::start(catalog.clone()).await;
+    for name in ["q3", "q5", "q6", "q10"] {
+        let sql = query_text(name);
+        let schema = sql::plan_sql(&sql, &catalog)
+            .unwrap()
+            .plan()
+            .schema()
+            .unwrap();
+        let (rows, _) = cluster.run(&sql).await.unwrap();
+        let golden = repo_root().join(format!("tests/golden/sf0.01/{name}.csv"));
+        compare(&rows, &read_golden(&golden, &schema).unwrap()).unwrap_or_else(|e| {
+            panic!("{name}: {e}");
+        });
+        let explain = match cluster
+            .coordinator
+            .query(&format!("EXPLAIN {sql}"))
+            .await
+            .unwrap()
+        {
+            QueryResult::Explain(text) => text,
+            QueryResult::Rows(_) => panic!("expected EXPLAIN text"),
+        };
+        eprintln!("{name}\n{explain}");
+        assert!(
+            explain.contains("Exchange(distribution=[singleton])"),
+            "{name}: {explain}"
+        );
+        if name != "q6" {
+            assert!(
+                explain.contains("distribution=[hash")
+                    || explain.contains("distribution=[broadcast"),
+                "{name}"
+            );
+        }
+    }
+    assert!(cluster.workers.iter().all(|w| w.outputs_held() == 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]

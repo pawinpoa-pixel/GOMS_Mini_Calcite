@@ -75,10 +75,28 @@ impl Coordinator {
     pub async fn query(&self, sql: &str) -> Result<QueryResult> {
         let statement = plan_sql(sql, &self.catalog)?;
         let optimized = optimizer::optimize(statement.plan())?;
-        let plan = crate::distribute(&optimizer::to_physical(&optimized.plan)?);
+        let plan = self.distributed_plan(&optimized.plan)?;
         match statement {
             PlannedStatement::Explain(_) => Ok(QueryResult::Explain(self.explain(&plan)?)),
             PlannedStatement::Query(_) => Ok(QueryResult::Rows(self.run(&plan).await?)),
+        }
+    }
+
+    /// The Volcano planner places the Exchanges by cost. If its plan cannot be cut into
+    /// stages, the hand-written rewrite is used instead.
+    fn distributed_plan(&self, logical: &common::LogicalPlan) -> Result<PhysicalPlan> {
+        let rows = |table: &str| {
+            self.catalog
+                .get(table)
+                .map(|source| source.statistics().row_count)
+                .map_err(|error| common::CommonError::InvalidPlan(error.to_string()))
+        };
+        let planned = optimizer::volcano::plan_distributed(logical, &rows, self.workers.len())
+            .map_err(CoordinatorError::from)
+            .and_then(|best| fragment(&best.plan).map(|_| best.plan));
+        match planned {
+            Ok(plan) => Ok(plan),
+            Err(_) => Ok(crate::distribute(&optimizer::to_physical(logical)?)),
         }
     }
 

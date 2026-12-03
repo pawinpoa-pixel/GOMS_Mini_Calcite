@@ -5,7 +5,7 @@
 //! children first, so running them in order means every input is ready when it is read.
 //! The last stage is the root of the query.
 
-use common::{Distribution, Expr, PhysicalPlan};
+use common::{AggregateMode, Distribution, Expr, PhysicalPlan};
 
 use crate::error::{CoordinatorError, Result};
 
@@ -125,7 +125,10 @@ fn push_stage(
         _ => Parallelism::Single,
     };
     if parallelism == Parallelism::PerBucket
-        && !matches!(bucket_distribution(&plan, stages)?, Distribution::Hash(_))
+        && !matches!(
+            bucket_distribution(&plan, stages)?,
+            Distribution::Hash(_) | Distribution::Any
+        )
     {
         return Err(CoordinatorError::Unsupported(
             "a bucketed stage without partitioned output".into(),
@@ -195,6 +198,16 @@ fn bucket_distribution(plan: &PhysicalPlan, stages: &[Stage]) -> Result<Distribu
                 _ => Err(unsupported()),
             }
         }
+        // Merging partial results is correct whatever the input partitioning; the output
+        // is not partitioned by anything useful, and an Exchange above must follow.
+        PhysicalPlan::HashAggregate {
+            input,
+            mode: AggregateMode::Partial,
+            ..
+        } => match bucket_distribution(input, stages)? {
+            Distribution::Hash(_) | Distribution::Any => Ok(Distribution::Any),
+            _ => Err(unsupported()),
+        },
         PhysicalPlan::HashAggregate {
             input, group_by, ..
         } => match bucket_distribution(input, stages)? {

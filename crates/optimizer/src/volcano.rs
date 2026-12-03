@@ -5,7 +5,7 @@
 //! so this is not an exhaustive or globally optimal search. It considers join association,
 //! connected join subsets, and swapped inputs. A projection restores the original column
 //! order after reordering, because expressions above use positional references.
-//! Distributed traits and exchange placement are not part of this local search.
+//! Distributed traits and exchange placement are a second pass, in [`plan_distributed`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,7 +18,10 @@ use common::{
 use crate::cost::{Estimate, estimate};
 use crate::naive::split_join_condition;
 
+mod distributed;
 mod join_order;
+
+pub use distributed::{plan_distributed, plan_distributed_with_traits};
 
 /// The chosen plan and its estimated cost.
 #[derive(Debug, Clone)]
