@@ -1,10 +1,29 @@
-# Local services for development. For now only PostgreSQL (used by the Postgres adapter);
-# the coordinator and workers are added in a later stage.
+# The whole cluster: PostgreSQL, a coordinator and three workers.
 #
-#   docker compose up -d postgres       start it
-#   scripts/load_postgres.sh 0.01        load TPC-H data
+#   scripts/gen_tpch.sh 0.01                 TPC-H files, mounted read-only at /app/data
+#   docker compose up -d --build --wait      start everything
+#   cargo run -p cli -- --coordinator http://127.0.0.1:7000 -e "SELECT ..."
+#   docker kill mini-calcite-worker-2        a query in flight still returns the right answer
+#
+# Only PostgreSQL is needed for the Postgres adapter tests (see README):
+#   docker compose up -d --wait postgres
 #
 # The credentials below are for a local throwaway database only.
+x-service: &service
+  image: mini-calcite
+  pull_policy: never # built by the coordinator service below
+  volumes:
+    - ./data:/app/data:ro
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7001/health"]
+    interval: 2s
+    timeout: 3s
+    retries: 15
+
+x-worker: &worker
+  <<: *service
+  command: ["worker", "--listen", "0.0.0.0:7001", "--data", "/app/data/sf0.01"]
+
 services:
   postgres:
     image: postgres:16
@@ -21,6 +40,39 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+
+  worker-1:
+    <<: *worker
+    container_name: mini-calcite-worker-1
+
+  worker-2:
+    <<: *worker
+    container_name: mini-calcite-worker-2
+
+  worker-3:
+    <<: *worker
+    container_name: mini-calcite-worker-3
+
+  coordinator:
+    <<: *service
+    build: . # the only service that builds the shared image
+    container_name: mini-calcite-coordinator
+    command:
+      - coordinator
+      - --listen=0.0.0.0:7000
+      - --data=/app/data/sf0.01
+      - --workers=http://worker-1:7001,http://worker-2:7001,http://worker-3:7001
+    ports:
+      - "7000:7000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7000/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    depends_on:
+      - worker-1
+      - worker-2
+      - worker-3
 
 volumes:
   pgdata:

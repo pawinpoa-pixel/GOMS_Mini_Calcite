@@ -6,6 +6,7 @@ use adapters::{Catalog, Format, MemTable};
 use arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
 use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
+use axum::response::IntoResponse;
 use common::{
     AggregateCall, AggregateFunction, AggregateMode, DataType, Distribution, Field, PhysicalPlan,
     Schema, SortKey,
@@ -15,27 +16,70 @@ use exec::ipc;
 use tpch_tests::{compare, query_text, read_golden, repo_root, run_sql};
 use worker::Worker;
 
+#[derive(Clone, Copy)]
+enum Failure {
+    Dies,
+    Hangs,
+}
+
 struct Cluster {
     coordinator: Coordinator,
     workers: Vec<Arc<Worker>>,
+    urls: Vec<String>,
 }
 
 impl Cluster {
     /// Starts three workers on free ports, all reading `catalog`.
     async fn start(catalog: Catalog) -> Cluster {
+        Cluster::start_failing(catalog, None).await
+    }
+
+    /// Like `start`, but worker `victim` dies once it has finished one task.
+    async fn start_killing(catalog: Catalog, victim: Option<usize>) -> Cluster {
+        Cluster::start_failing(catalog, victim.map(|v| (v, Failure::Dies))).await
+    }
+
+    /// A `Dies` worker refuses every request once it has finished one task, as a killed
+    /// process would. A `Hangs` worker never answers a task again but still answers
+    /// `/health`.
+    async fn start_failing(catalog: Catalog, victim: Option<(usize, Failure)>) -> Cluster {
         let mut urls = Vec::new();
         let mut workers = Vec::new();
-        for _ in 0..3 {
+        for index in 0..3 {
             let worker = Arc::new(Worker::new(catalog.clone()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             urls.push(format!("http://{}", listener.local_addr().unwrap()));
-            let router = worker::router(worker.clone());
+            let mut router = worker::router(worker.clone());
+            if let Some((_, failure)) = victim.filter(|(v, _)| *v == index) {
+                let watched = worker.clone();
+                router = router.layer(axum::middleware::from_fn(
+                    move |request: axum::extract::Request, next: axum::middleware::Next| {
+                        let failed = watched.tasks_run() >= 1;
+                        let is_task = request.uri().path() == "/tasks";
+                        async move {
+                            match failure {
+                                Failure::Dies if failed => {
+                                    return axum::http::StatusCode::SERVICE_UNAVAILABLE
+                                        .into_response();
+                                }
+                                Failure::Hangs if failed && is_task => {
+                                    std::future::pending::<()>().await;
+                                }
+                                _ => {}
+                            }
+                            next.run(request).await
+                        }
+                    },
+                ));
+            }
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
             workers.push(worker);
         }
         Cluster {
-            coordinator: Coordinator::new(catalog, urls),
+            coordinator: Coordinator::new(catalog, urls.clone())
+                .with_task_timeout(std::time::Duration::from_secs(2)),
             workers,
+            urls,
         }
     }
 
@@ -227,6 +271,53 @@ async fn an_aggregate_runs_one_partial_task_per_worker() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_worker_lost_mid_query_is_recovered_from() {
+    let sql = "SELECT region, sum(price) AS total, count(*) AS n, max(id) AS last \
+               FROM sales GROUP BY region ORDER BY region";
+    let expected = run_sql(sql, &sales()).unwrap().0;
+    for victim in 0..3 {
+        let cluster = Cluster::start_killing(sales(), Some(victim)).await;
+        let (rows, output) = cluster.run(sql).await.unwrap();
+        compare(&rows, &expected).unwrap();
+        // Its first task finished, then it died, so the result must come from the others.
+        assert_eq!(cluster.workers[victim].tasks_run(), 1, "victim {victim}");
+        for stage in &output.stages {
+            assert!(
+                stage.tasks.iter().all(|t| t.0 != cluster.urls[victim]),
+                "victim {victim}, stage {}: {:?}",
+                stage.stage,
+                stage.tasks
+            );
+        }
+        // Later queries skip the dead worker from the start.
+        let (rows, _) = cluster.run(sql).await.unwrap();
+        compare(&rows, &expected).unwrap();
+        assert_eq!(cluster.workers[victim].tasks_run(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_worker_is_given_up_on() {
+    let sql = "SELECT region, sum(price) AS total, count(*) AS n, max(id) AS last \
+               FROM sales GROUP BY region ORDER BY region";
+    let expected = run_sql(sql, &sales()).unwrap().0;
+    let cluster = Cluster::start_failing(sales(), Some((1, Failure::Hangs))).await;
+    let (rows, output) = cluster.run(sql).await.unwrap();
+    compare(&rows, &expected).unwrap();
+    assert!(
+        output
+            .stages
+            .iter()
+            .all(|s| s.tasks.iter().all(|t| t.0 != cluster.urls[1]))
+    );
+    // It stays written off, so the next query does not wait for it again.
+    let started = std::time::Instant::now();
+    let (rows, _) = cluster.run(sql).await.unwrap();
+    compare(&rows, &expected).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn avg_runs_on_hashed_groups() {
     let cluster = Cluster::start(sales()).await;
     let sql = "SELECT region, avg(price) AS mean FROM sales GROUP BY region ORDER BY region";
@@ -317,6 +408,29 @@ async fn planner_chosen_exchanges_match_duckdb_on_three_workers() {
         }
     }
     assert!(cluster.workers.iter().all(|w| w.outputs_held() == 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn q3_survives_a_worker_dying_and_matches_duckdb() {
+    let dir = repo_root().join("data").join("sf0.01");
+    if !dir.is_dir() {
+        eprintln!("skipping sf0.01: {} not found", dir.display());
+        return;
+    }
+    let catalog = Catalog::tpch(&dir, Format::Parquet).unwrap();
+    let sql = query_text("q3");
+    let schema = sql::plan_sql(&sql, &catalog)
+        .unwrap()
+        .plan()
+        .schema()
+        .unwrap();
+    let golden = read_golden(&repo_root().join("tests/golden/sf0.01/q3.csv"), &schema).unwrap();
+    for victim in 0..3 {
+        let cluster = Cluster::start_killing(catalog.clone(), Some(victim)).await;
+        let (rows, _) = cluster.run(&sql).await.unwrap();
+        compare(&rows, &golden).unwrap_or_else(|e| panic!("victim {victim}: {e}"));
+        assert_eq!(cluster.workers[victim].tasks_run(), 1, "victim {victim}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

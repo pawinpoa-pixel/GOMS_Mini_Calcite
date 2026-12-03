@@ -8,6 +8,7 @@ adapters = { path = "../adapters" }
 axum = { workspace = true }
 clap = { workspace = true }
 common = { path = "../common" }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 optimizer = { path = "../optimizer" }
 reqwest = { workspace = true }
 serde = { workspace = true }

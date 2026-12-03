@@ -114,6 +114,29 @@ into stages, the coordinator falls back to the older hand-written rewrite. Postg
 scans are treated like any other single-partition scan; no separate convention converter
 is planned yet.
 
+### Worker failures
+
+Before each query the coordinator probes every worker's `/health`. If a worker dies
+mid-query (a failed request), it probes again, drops the dead workers, re-runs the
+finished tasks whose output was on them (task ids are stable and tasks deterministic), and
+retries the failing stage on the live workers. The query then returns the same rows. A
+query fails only if no worker is left, or after 5 recoveries.
+
+### Docker
+
+`docker compose` runs PostgreSQL, a coordinator and three workers from one image, with
+`./data` mounted read-only:
+
+```sh
+scripts/gen_tpch.sh 0.01
+docker compose up -d --build --wait
+cargo cli --coordinator http://127.0.0.1:7000 -f queries/q3.sql
+docker kill mini-calcite-worker-2     # even mid-query; queries keep returning the same rows
+docker compose down
+```
+
+The first image build compiles the workspace in release mode and takes several minutes.
+
 ## PostgreSQL
 
 After generating SF 0.01 data, start and load the local Compose database:

@@ -1,11 +1,19 @@
 //! Runs a query's stages on the workers, one stage after another.
 //!
-//! All tasks of a stage run at the same time, each on worker `task % workers`, and the next
-//! stage starts when they have all finished. Each task's output stays on its worker until
-//! the query ends; the tasks of the next stage fetch it from there.
+//! All tasks of a stage run at the same time, each on live worker `task % live.len()`, and
+//! the next stage starts when they have all finished. Each task's output stays on its
+//! worker until the query ends; the tasks of the next stage fetch it from there.
+//!
+//! If a worker dies mid-query, the coordinator probes every worker's `/health`, drops the
+//! dead ones, and re-runs the finished tasks whose output was on a dead worker (oldest
+//! stage first) before retrying the stage that failed. Task ids are stable and tasks are
+//! deterministic, so a re-run produces the same output under the same URL path.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use adapters::Catalog;
 use common::task::{HashPartitioning, StageOutput, TaskRequest, TaskResponse, output_path};
@@ -16,11 +24,28 @@ use tokio::task::JoinSet;
 use crate::error::{CoordinatorError, Result};
 use crate::fragment::{Parallelism, Stage, fragment};
 
+/// How many times one query may lose workers and recover before it gives up.
+const MAX_RECOVERIES: usize = 5;
+
+/// How long to wait for a worker to answer `/health`, or to accept a connection.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a task may run before its worker is treated as hung and given up on.
+const TASK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long a worker that failed is skipped without probing it again.
+const DEAD_FOR: Duration = Duration::from_secs(10);
+
+/// Workers that failed, and when.
+type Dead = Arc<Mutex<HashMap<String, Instant>>>;
+
 pub struct Coordinator {
     catalog: Catalog,
     workers: Vec<String>,
     client: reqwest::Client,
     next_query: AtomicU64,
+    dead: Dead,
+    task_timeout: Duration,
 }
 
 /// What a query returns: the rows as an Arrow IPC stream, or EXPLAIN text.
@@ -66,9 +91,27 @@ impl Coordinator {
         Coordinator {
             catalog,
             workers,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(PROBE_TIMEOUT)
+                .build()
+                .expect("a default HTTP client"),
             next_query: AtomicU64::new(1),
+            dead: Dead::default(),
+            task_timeout: TASK_TIMEOUT,
         }
+    }
+
+    /// Gives up on a worker whose task takes longer than `timeout`.
+    pub fn with_task_timeout(mut self, timeout: Duration) -> Self {
+        self.task_timeout = timeout;
+        self
+    }
+
+    /// Workers that failed recently and are not worth contacting yet.
+    fn is_dead(&self, worker: &str) -> bool {
+        let mut dead = self.dead.lock().unwrap();
+        dead.retain(|_, since| since.elapsed() < DEAD_FOR);
+        dead.contains_key(worker)
     }
 
     /// Plans and runs `sql`, or explains how it would run.
@@ -130,66 +173,168 @@ impl Coordinator {
         }
         let query = self.next_query.fetch_add(1, Ordering::Relaxed);
         let result = self.run_stages(query, plan).await;
-        // The outputs are no longer needed, whether the query succeeded or not.
-        for worker in &self.workers {
-            let url = format!("{worker}/queries/{query}");
-            let _ = self.client.delete(url).send().await;
-        }
+        // The outputs are no longer needed, whether the query succeeded or not. Dead
+        // workers just fail the request.
+        let cleanups = self
+            .workers
+            .iter()
+            .filter(|worker| !self.is_dead(worker))
+            .map(|worker| {
+                let request = self
+                    .client
+                    .delete(format!("{worker}/queries/{query}"))
+                    .timeout(PROBE_TIMEOUT);
+                async move {
+                    let _ = request.send().await;
+                }
+            });
+        futures_util::future::join_all(cleanups).await;
         result
+    }
+
+    /// The workers that answer `/health` right now, not counting those that failed in the
+    /// last few seconds. Those that fail the probe are remembered as dead.
+    async fn live_workers(&self) -> Vec<String> {
+        let probes = self
+            .workers
+            .iter()
+            .filter(|worker| !self.is_dead(worker))
+            .map(|worker| {
+                let request = self
+                    .client
+                    .get(format!("{worker}/health"))
+                    .timeout(PROBE_TIMEOUT);
+                async move {
+                    let healthy = matches!(request.send().await, Ok(r) if r.status().is_success());
+                    (worker, healthy)
+                }
+            });
+        let mut live = Vec::new();
+        for (worker, healthy) in futures_util::future::join_all(probes).await {
+            if healthy {
+                live.push(worker.clone());
+            } else {
+                self.dead
+                    .lock()
+                    .unwrap()
+                    .insert(worker.clone(), Instant::now());
+            }
+        }
+        live
     }
 
     async fn run_stages(&self, query: u64, plan: &PhysicalPlan) -> Result<QueryOutput> {
         let stages = fragment(plan)?;
-        let mut outputs: Vec<StageOutput> = Vec::new();
-        let mut reports = Vec::new();
-        for stage in &stages {
-            let report = self.run_stage(query, stage, &stages, &outputs).await?;
-            outputs.push(StageOutput {
-                stage: stage.id,
-                urls: report
-                    .tasks
-                    .iter()
-                    .enumerate()
-                    .map(|(task, (worker, ..))| {
-                        format!("{worker}{}", output_path(query, stage.id, task))
-                    })
-                    .collect(),
-            });
-            reports.push(report);
+        let mut live = self.live_workers().await;
+        if live.is_empty() {
+            return Err(CoordinatorError::Unsupported("no worker is alive".into()));
         }
-        // The last stage is the root and has a single task.
-        let url = &outputs.last().expect("at least one stage").urls[0];
-        let response = self.client.get(url).send().await;
-        let ipc = checked(url, response).await?.bytes().await;
-        let ipc = ipc.map_err(|e| worker_error(url, e))?.to_vec();
-        Ok(QueryOutput {
-            ipc,
-            stages: reports,
-        })
+        let mut reports: Vec<StageReport> = Vec::new();
+        let mut recoveries = 0;
+        loop {
+            let error = match self.step(query, &stages, &mut reports, &live).await {
+                Ok(Some(ipc)) => {
+                    return Ok(QueryOutput {
+                        ipc,
+                        stages: reports,
+                    });
+                }
+                Ok(None) => continue,
+                Err(error) => error,
+            };
+            // A failure that did not lose a worker is not one recovery can fix.
+            let now_live = self.live_workers().await;
+            recoveries += 1;
+            if now_live.len() == live.len() || now_live.is_empty() || recoveries > MAX_RECOVERIES {
+                return Err(error);
+            }
+            live = now_live;
+        }
     }
 
-    async fn run_stage(
+    /// Re-runs tasks lost with a dead worker, then runs the next stage, or fetches the
+    /// result once every stage is done (`Some`).
+    async fn step(
         &self,
         query: u64,
-        stage: &Stage,
         stages: &[Stage],
-        outputs: &[StageOutput],
-    ) -> Result<StageReport> {
-        let partitions: Vec<Option<usize>> = match &stage.parallelism {
+        reports: &mut Vec<StageReport>,
+        live: &[String],
+    ) -> Result<Option<Vec<u8>>> {
+        for s in 0..reports.len() {
+            let lost: Vec<usize> = (0..reports[s].tasks.len())
+                .filter(|&task| !live.contains(&reports[s].tasks[task].0))
+                .collect();
+            if lost.is_empty() {
+                continue;
+            }
+            let rerun = self
+                .run_tasks(query, &stages[s], stages, reports, &lost, live)
+                .await?;
+            for (task, worker, rows) in rerun {
+                let slot = &mut reports[s].tasks[task];
+                slot.0 = worker;
+                slot.2 = rows;
+            }
+        }
+        if let Some(stage) = stages.get(reports.len()) {
+            let all: Vec<usize> = (0..self.partitions(stage)?.len()).collect();
+            let done = self
+                .run_tasks(query, stage, stages, reports, &all, live)
+                .await?;
+            let partitions = self.partitions(stage)?;
+            let mut tasks = vec![(String::new(), None, 0); partitions.len()];
+            for (task, worker, rows) in done {
+                tasks[task] = (worker, partitions[task], rows);
+            }
+            reports.push(StageReport {
+                stage: stage.id,
+                tasks,
+            });
+            return Ok(None);
+        }
+        // The last stage is the root and has a single task.
+        let last = reports.last().expect("at least one stage");
+        let url = output_url(query, last, 0);
+        let response = self.client.get(&url).send().await;
+        let ipc = checked(&url, response).await?.bytes().await;
+        Ok(Some(ipc.map_err(|e| worker_error(&url, e))?.to_vec()))
+    }
+
+    /// The partition each task of `stage` reads, which also says how many tasks it has.
+    fn partitions(&self, stage: &Stage) -> Result<Vec<Option<usize>>> {
+        Ok(match &stage.parallelism {
             Parallelism::Single => vec![None],
             Parallelism::PerPartition { table } => (0..self.catalog.get(table)?.partitions())
                 .map(Some)
                 .collect(),
             Parallelism::PerBucket => vec![None; self.workers.len()],
-        };
+        })
+    }
+
+    /// Runs the given tasks of `stage` at the same time on the live workers. Returns
+    /// `(task, worker, rows)` for each. `reports` holds the stages before this one.
+    async fn run_tasks(
+        &self,
+        query: u64,
+        stage: &Stage,
+        stages: &[Stage],
+        reports: &[StageReport],
+        tasks: &[usize],
+        live: &[String],
+    ) -> Result<Vec<(usize, String, usize)>> {
+        let partitions = self.partitions(stage)?;
         let mut running = JoinSet::new();
-        for (task, &partition) in partitions.iter().enumerate() {
-            let worker = self.workers[task % self.workers.len()].clone();
+        for &task in tasks {
+            let partition = partitions[task];
+            let worker = live[task % live.len()].clone();
             let inputs: Vec<StageOutput> = stage
                 .inputs
                 .iter()
                 .map(|&id| {
-                    let source = &outputs[id];
+                    let source: Vec<String> = (0..reports[id].tasks.len())
+                        .map(|t| output_url(query, &reports[id], t))
+                        .collect();
                     let urls = match &stages[id].output {
                         Distribution::Hash(_) => {
                             let buckets: Vec<usize> = match stage.parallelism {
@@ -197,7 +342,6 @@ impl Coordinator {
                                 _ => (0..self.workers.len()).collect(),
                             };
                             source
-                                .urls
                                 .iter()
                                 .flat_map(|url| {
                                     buckets
@@ -206,7 +350,7 @@ impl Coordinator {
                                 })
                                 .collect()
                         }
-                        _ => source.urls.clone(),
+                        _ => source,
                     };
                     StageOutput { stage: id, urls }
                 })
@@ -227,30 +371,52 @@ impl Coordinator {
                 inputs,
             };
             let client = self.client.clone();
+            let dead = self.dead.clone();
+            let timeout = self.task_timeout;
             running.spawn(async move {
-                let rows = post_task(&client, &worker, &request).await?.rows;
+                let rows = post_task(&client, &worker, &request, timeout, &dead)
+                    .await?
+                    .rows;
                 Ok::<_, CoordinatorError>((task, worker, rows))
             });
         }
-        let mut tasks = vec![(String::new(), None, 0); partitions.len()];
-        while let Some(done) = running.join_next().await {
-            let (task, worker, rows) = done.expect("task panicked")?;
-            tasks[task] = (worker, partitions[task], rows);
+        let mut done = Vec::with_capacity(tasks.len());
+        while let Some(result) = running.join_next().await {
+            done.push(result.expect("task panicked")?);
         }
-        Ok(StageReport {
-            stage: stage.id,
-            tasks,
-        })
+        Ok(done)
     }
+}
+
+/// Where task `task` of the stage in `report` keeps its output.
+fn output_url(query: u64, report: &StageReport, task: usize) -> String {
+    format!(
+        "{}{}",
+        report.tasks[task].0,
+        output_path(query, report.stage, task)
+    )
 }
 
 async fn post_task(
     client: &reqwest::Client,
     worker: &str,
     request: &TaskRequest,
+    timeout: Duration,
+    dead: &Dead,
 ) -> Result<TaskResponse> {
     let url = format!("{worker}/tasks");
-    let response = client.post(&url).json(request).send().await;
+    let response = client
+        .post(&url)
+        .json(request)
+        .timeout(timeout)
+        .send()
+        .await;
+    if matches!(&response, Err(e) if e.is_timeout()) {
+        // A worker that hangs may still answer `/health`, so it is written off here.
+        dead.lock()
+            .unwrap()
+            .insert(worker.to_string(), Instant::now());
+    }
     let response = checked(&url, response).await?;
     response.json().await.map_err(|e| worker_error(&url, e))
 }
