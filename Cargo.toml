@@ -9,6 +9,7 @@ members = [
     "crates/coordinator",
     "crates/worker",
     "crates/cli",
+    "crates/bench",
     "tests",
 ]
 

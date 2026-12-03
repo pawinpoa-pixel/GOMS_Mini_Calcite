@@ -127,7 +127,7 @@ impl Coordinator {
 
     /// The Volcano planner places the Exchanges by cost. If its plan cannot be cut into
     /// stages, the hand-written rewrite is used instead.
-    fn distributed_plan(&self, logical: &common::LogicalPlan) -> Result<PhysicalPlan> {
+    pub fn distributed_plan(&self, logical: &common::LogicalPlan) -> Result<PhysicalPlan> {
         let rows = |table: &str| {
             self.catalog
                 .get(table)

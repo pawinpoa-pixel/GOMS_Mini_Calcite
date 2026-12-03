@@ -20,6 +20,7 @@ and workers.
 | `crates/coordinator` | Coordinator server: cuts plans into stages and schedules them on workers |
 | `crates/worker` | Worker server: runs tasks and serves their output |
 | `crates/cli` | Command-line client, local or through the coordinator |
+| `crates/bench` | Benchmark runner (see Benchmarks) |
 | `tests` | TPC-H end-to-end tests and golden results |
 | `queries` | TPC-H test queries |
 | `scripts` | Test data generation and loading |
@@ -136,6 +137,33 @@ docker compose down
 ```
 
 The first image build compiles the workspace in release mode and takes several minutes.
+A worker that is dead or whose task runs past the task timeout (5 minutes) is skipped for
+10 seconds before the coordinator probes it again.
+
+## Benchmarks
+
+One command generates the tables in [docs/benchmarks.md](docs/benchmarks.md): Q1, Q3, Q5,
+Q6 and Q10 locally with the naive and the Volcano planner, on 1, 2 and 3 workers, and with a
+worker dying mid-query. Planning and execution are timed separately (median of 3 runs).
+
+```sh
+scripts/gen_tpch.sh 0.1                  # run in Bash (Git Bash or WSL on Windows)
+cargo run --release -p bench -- --data data/sf0.1 --out docs/benchmarks.md
+```
+
+What the SF 0.1 numbers show:
+
+- **Planning is negligible.** It takes 0.1–2 ms, against 4–100 ms to execute. The Volcano
+  planner costs about 0.1–0.6 ms more than the naive one, and the distributed planner about
+  twice that.
+- **Volcano and naive run about equally fast locally.** The rewrite rules already pick good
+  plans for these queries, so the cost-based search has little left to improve.
+- **More workers do not make queries faster here.** The workers are processes on one
+  machine that share its CPU, and each query reads only 0.1 GB, so adding workers adds
+  HTTP and shuffle work but no extra compute. Q3 is the exception (56 → 42 ms from 1 to 3
+  workers). Speed-ups need workers on separate machines or a larger scale factor.
+- **Recovery is cheap.** Losing a worker mid-query changes the time by a few
+  milliseconds, and the rows always match.
 
 ## PostgreSQL
 
