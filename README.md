@@ -4,9 +4,9 @@ A small, distributed, extensible query optimizer and engine written in Rust, bas
 Apache Calcite paper (Begoli et al., *Apache Calcite: A Foundational Framework for Optimized
 Query Processing Over Heterogeneous Data Sources*, SIGMOD 2018).
 
-It parses SQL, turns it into relational algebra, optimizes it with rewrite rules or an
-experimental local Volcano-style cost-based planner, and can run queries on a coordinator
-and workers.
+It parses SQL, turns it into relational algebra, optimizes it with rewrite rules and a
+Volcano-style cost-based planner, and runs queries locally or on a coordinator and workers.
+On the cluster, the cost-based planner also decides where rows move between workers.
 
 ## Layout
 
@@ -14,7 +14,7 @@ and workers.
 | --- | --- |
 | `crates/common` | Data types, schemas, expressions, logical and physical plans, traits |
 | `crates/sql` | SQL parsing, catalog, validation, logical plan building |
-| `crates/optimizer` | Rewrite rules, local cost-based planner and physical plans |
+| `crates/optimizer` | Rewrite rules, cost-based planner (local and distributed), physical plans |
 | `crates/adapters` | `TableSource` trait; CSV, Parquet, PostgreSQL and in-memory tables |
 | `crates/exec` | Physical operators over Arrow record batches, Arrow IPC |
 | `crates/coordinator` | Coordinator server: cuts plans into stages and schedules them on workers |
@@ -48,7 +48,7 @@ The TPC-H tests skip a scale factor if its data is absent. Generate `0.1` as wel
 those additional tests. On Windows, use WSL with Rust and DuckDB installed inside WSL:
 the committed generation scripts may not work with a Windows DuckDB executable in Git Bash.
 
-To check the stage 7 and 8 work:
+To run only the planner and cluster tests:
 
 ```sh
 cargo test -p optimizer volcano -- --nocapture
@@ -62,7 +62,7 @@ in-process workers with the SF 0.01 golden result. Check the output for `skippin
 test can mean its required data was not present. PostgreSQL tests require the separate setup
 below.
 
-A full build of the tests, clippy and the release binaries takes about 1.7 GB in `target/`
+A full build of the tests, clippy and the release binaries takes about 1.9 GB in `target/`
 (mostly Arrow and Parquet, compiled once for debug and once for release); `cargo clean`
 frees it.
 
@@ -111,9 +111,9 @@ tasks on the workers, which exchange rows as Arrow IPC over HTTP. The Volcano pl
 shuffle, broadcast or gather for each join, splits aggregates into partial and final, and
 adds no Exchange or Sort where the required distribution or collation already holds.
 Changing table sizes flips a join between broadcast and shuffle. If its plan cannot be cut
-into stages, the coordinator falls back to the older hand-written rewrite. PostgreSQL
-scans are treated like any other single-partition scan; no separate convention converter
-is planned yet.
+into stages, the coordinator falls back to the older hand-written rewrite and logs why;
+`EXPLAIN` names the planner that made the plan. PostgreSQL scans are treated like any other
+single-partition scan, with no separate convention converter.
 
 ### Worker failures
 
@@ -157,7 +157,7 @@ cargo run --release -p bench -- --data data/sf0.1 --out docs/benchmarks.md
 
 What the SF 0.1 numbers show:
 
-- **Planning is negligible.** It takes 0.1–2 ms, against 4–100 ms to execute. The Volcano
+- **Planning is negligible.** It takes 0.1–2 ms, against 4–110 ms to execute. The Volcano
   planner costs about 0.1–0.6 ms more than the naive one, and the distributed planner about
   twice that.
 - **Volcano and naive run about equally fast locally.** The rewrite rules already pick good
@@ -166,8 +166,8 @@ What the SF 0.1 numbers show:
   machine that share its CPU, and each query reads only 0.1 GB, so adding workers adds
   HTTP and shuffle work but no extra compute. Q3 is the exception (56 → 42 ms from 1 to 3
   workers). Speed-ups need workers on separate machines or a larger scale factor.
-- **Recovery is cheap.** Losing a worker mid-query changes the time by a few
-  milliseconds, and the rows always match.
+- **Recovery is cheap.** Losing a worker mid-query adds at most about 15 ms, and the rows
+  always match.
 
 ## PostgreSQL
 

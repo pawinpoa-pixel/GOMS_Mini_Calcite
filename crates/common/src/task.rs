@@ -49,8 +49,3 @@ pub struct TaskResponse {
 pub fn output_path(query: u64, stage: usize, task: usize) -> String {
     format!("/queries/{query}/stages/{stage}/tasks/{task}/output")
 }
-
-/// Path for one bucket of a hash-partitioned task output.
-pub fn bucket_path(query: u64, stage: usize, task: usize, bucket: usize) -> String {
-    format!("{}/buckets/{bucket}", output_path(query, stage, task))
-}

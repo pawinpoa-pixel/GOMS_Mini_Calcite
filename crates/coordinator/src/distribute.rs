@@ -12,7 +12,7 @@
 //! ```
 //!
 //! Equijoins without residual filters shuffle both inputs by their join keys, then gather
-//! the joined rows for the parent. More advanced exchange placement belongs in stage 9.
+//! the joined rows for the parent.
 
 use common::{AggregateCall, AggregateFunction, AggregateMode, Distribution, PhysicalPlan};
 

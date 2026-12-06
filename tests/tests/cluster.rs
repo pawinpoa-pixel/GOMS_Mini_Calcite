@@ -451,7 +451,7 @@ async fn unavailable_workers_return_an_error() {
     server.abort();
 }
 
-/// Milestone of stage 6: TPC-H Q6 on three workers gives DuckDB's answer.
+/// TPC-H Q6 on three workers gives DuckDB's answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn q6_on_three_workers_matches_duckdb() {
     for sf in ["sf0.01", "sf0.1"] {

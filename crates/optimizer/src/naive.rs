@@ -1,7 +1,7 @@
 //! The simplest possible logical → physical translation: one physical operator per
 //! logical operator, no choices and no cost model.
 //!
-//! It is the baseline. The Volcano planner (stage 7) replaces it with a cost-based search,
+//! It is the baseline. The Volcano planner replaces it with a cost-based search,
 //! and its plans should never cost more than this one's.
 //!
 //! The only decisions made here are mechanical ones:
