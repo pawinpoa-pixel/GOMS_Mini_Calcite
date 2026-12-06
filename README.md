@@ -140,6 +140,10 @@ The first image build compiles the workspace in release mode and takes several m
 A worker that is dead or whose task runs past the task timeout (5 minutes) is skipped for
 10 seconds before the coordinator probes it again.
 
+The coordinator (port 7000) and PostgreSQL (port 5433) are published on `127.0.0.1` only.
+On macOS the AirPlay Receiver also listens on port 7000, so while no coordinator is running,
+requests to that port get an empty `403 Forbidden` from AirPlay instead of an error.
+
 ## Benchmarks
 
 One command generates the tables in [docs/benchmarks.md](docs/benchmarks.md): Q1, Q3, Q5,

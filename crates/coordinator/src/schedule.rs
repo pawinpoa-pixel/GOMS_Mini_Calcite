@@ -172,15 +172,16 @@ impl Coordinator {
             }
         };
         let mut text = format!("Planner: {planner}\n\nDistributed physical plan:\n{plan}");
+        let count = |n: usize| format!("{n} task{}", if n == 1 { "" } else { "s" });
         for stage in fragment(plan)? {
             let tasks = match &stage.parallelism {
-                Parallelism::Single => "1 task".to_string(),
+                Parallelism::Single => count(1),
                 Parallelism::PerPartition { table } => {
                     let n = self.catalog.get(table)?.partitions();
-                    format!("{n} tasks, one per partition of {table}")
+                    format!("{}, one per partition of {table}", count(n))
                 }
                 Parallelism::PerBucket => {
-                    format!("{} tasks, one per hash bucket", self.workers.len())
+                    format!("{}, one per hash bucket", count(self.workers.len()))
                 }
             };
             text.push_str(&format!("\nStage {} ({tasks}):\n", stage.id));

@@ -32,7 +32,9 @@ services:
       POSTGRES_PASSWORD: minicalcite
       POSTGRES_DB: tpch
     ports:
-      - "5433:5432" # host port 5433, so it never clashes with a local PostgreSQL on 5432
+      # Host port 5433, so it never clashes with a local PostgreSQL on 5432. Published on
+      # 127.0.0.1 only: the throwaway password must not be reachable from the network.
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -63,7 +65,9 @@ services:
       - --data=/app/data/sf0.01
       - --workers=http://worker-1:7001,http://worker-2:7001,http://worker-3:7001
     ports:
-      - "7000:7000"
+      # 127.0.0.1 only. On macOS the AirPlay Receiver holds 0.0.0.0:7000, so publishing on
+      # all addresses fails with "address already in use"; a loopback port still works.
+      - "127.0.0.1:7000:7000"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7000/health"]
       interval: 2s

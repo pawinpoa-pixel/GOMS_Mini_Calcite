@@ -22,7 +22,7 @@ pub async fn send_query(url: &str, sql: &str) -> Result<Reply, String> {
         .send()
         .await
         .map_err(|e| format!("cannot reach the coordinator at {url}: {e}"))?;
-    let failed = !response.status().is_success();
+    let status = response.status();
     let stages = response
         .headers()
         .get(STAGES_HEADER)
@@ -31,7 +31,13 @@ pub async fn send_query(url: &str, sql: &str) -> Result<Reply, String> {
     let body = response.bytes().await.map_err(|e| e.to_string())?;
     let text = || String::from_utf8_lossy(&body).into_owned();
     match stages {
-        _ if failed => Err(text()),
+        // The coordinator always explains a failure. An empty answer comes from some other
+        // server on that port: on macOS the AirPlay Receiver also listens on port 7000.
+        _ if !status.is_success() && text().trim().is_empty() => Err(format!(
+            "{url} answered {status} with no message; is the coordinator running there? \
+             (On macOS, the AirPlay Receiver also answers on port 7000.)"
+        )),
+        _ if !status.is_success() => Err(text()),
         Some(stages) => Ok(Reply::Rows {
             ipc: body.to_vec(),
             stages,
