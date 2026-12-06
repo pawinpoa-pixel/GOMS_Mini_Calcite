@@ -610,7 +610,6 @@ dependencies = [
  "axum",
  "clap",
  "common",
- "futures-util",
  "optimizer",
  "reqwest",
  "serde",

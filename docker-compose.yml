@@ -2,7 +2,7 @@
 #
 #   scripts/gen_tpch.sh 0.01                 TPC-H files, mounted read-only at /app/data
 #   docker compose up -d --build --wait      start everything
-#   cargo run -p cli -- --coordinator http://127.0.0.1:7000 -e "SELECT ..."
+#   cargo cli --coordinator http://127.0.0.1:7000 "SELECT ..."
 #   docker kill mini-calcite-worker-2        a query in flight still returns the right answer
 #
 # Only PostgreSQL is needed for the Postgres adapter tests (see README):

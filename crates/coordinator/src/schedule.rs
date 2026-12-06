@@ -9,7 +9,7 @@
 //! stage first) before retrying the stage that failed. Task ids are stable and tasks are
 //! deterministic, so a re-run produces the same output under the same URL path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,6 +46,16 @@ pub struct Coordinator {
     next_query: AtomicU64,
     dead: Dead,
     task_timeout: Duration,
+}
+
+/// Which planner produced a distributed plan.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanSource {
+    /// The Volcano planner placed the Exchanges by cost.
+    Volcano,
+    /// The Volcano planner failed, or its plan could not be cut into stages, for this
+    /// reason; the hand-written rewrite was used instead.
+    Fallback(String),
 }
 
 /// What a query returns: the rows as an Arrow IPC stream, or EXPLAIN text.
@@ -118,9 +128,12 @@ impl Coordinator {
     pub async fn query(&self, sql: &str) -> Result<QueryResult> {
         let statement = plan_sql(sql, &self.catalog)?;
         let optimized = optimizer::optimize(statement.plan())?;
-        let plan = self.distributed_plan(&optimized.plan)?;
+        let (plan, source) = self.choose_plan(&optimized.plan)?;
+        if let PlanSource::Fallback(reason) = &source {
+            eprintln!("Volcano plan not used ({reason}); running the hand-written plan instead");
+        }
         match statement {
-            PlannedStatement::Explain(_) => Ok(QueryResult::Explain(self.explain(&plan)?)),
+            PlannedStatement::Explain(_) => Ok(QueryResult::Explain(self.explain(&plan, &source)?)),
             PlannedStatement::Query(_) => Ok(QueryResult::Rows(self.run(&plan).await?)),
         }
     }
@@ -128,6 +141,11 @@ impl Coordinator {
     /// The Volcano planner places the Exchanges by cost. If its plan cannot be cut into
     /// stages, the hand-written rewrite is used instead.
     pub fn distributed_plan(&self, logical: &common::LogicalPlan) -> Result<PhysicalPlan> {
+        Ok(self.choose_plan(logical)?.0)
+    }
+
+    /// Like [`Coordinator::distributed_plan`], and also says which planner made the plan.
+    pub fn choose_plan(&self, logical: &common::LogicalPlan) -> Result<(PhysicalPlan, PlanSource)> {
         let rows = |table: &str| {
             self.catalog
                 .get(table)
@@ -138,13 +156,22 @@ impl Coordinator {
             .map_err(CoordinatorError::from)
             .and_then(|best| fragment(&best.plan).map(|_| best.plan));
         match planned {
-            Ok(plan) => Ok(plan),
-            Err(_) => Ok(crate::distribute(&optimizer::to_physical(logical)?)),
+            Ok(plan) => Ok((plan, PlanSource::Volcano)),
+            Err(error) => {
+                let plan = crate::distribute(&optimizer::to_physical(logical)?);
+                Ok((plan, PlanSource::Fallback(error.to_string())))
+            }
         }
     }
 
-    fn explain(&self, plan: &PhysicalPlan) -> Result<String> {
-        let mut text = format!("Distributed physical plan:\n{plan}");
+    fn explain(&self, plan: &PhysicalPlan, source: &PlanSource) -> Result<String> {
+        let planner = match source {
+            PlanSource::Volcano => "Volcano (Exchanges placed by cost)".to_string(),
+            PlanSource::Fallback(reason) => {
+                format!("hand-written fallback, because the Volcano plan failed: {reason}")
+            }
+        };
+        let mut text = format!("Planner: {planner}\n\nDistributed physical plan:\n{plan}");
         for stage in fragment(plan)? {
             let tasks = match &stage.parallelism {
                 Parallelism::Single => "1 task".to_string(),
@@ -175,52 +202,49 @@ impl Coordinator {
         let result = self.run_stages(query, plan).await;
         // The outputs are no longer needed, whether the query succeeded or not. Dead
         // workers just fail the request.
-        let cleanups = self
-            .workers
-            .iter()
-            .filter(|worker| !self.is_dead(worker))
-            .map(|worker| {
-                let request = self
-                    .client
-                    .delete(format!("{worker}/queries/{query}"))
-                    .timeout(PROBE_TIMEOUT);
-                async move {
-                    let _ = request.send().await;
-                }
+        let mut cleanups = JoinSet::new();
+        for worker in self.workers.iter().filter(|worker| !self.is_dead(worker)) {
+            let request = self
+                .client
+                .delete(format!("{worker}/queries/{query}"))
+                .timeout(PROBE_TIMEOUT);
+            cleanups.spawn(async move {
+                let _ = request.send().await;
             });
-        futures_util::future::join_all(cleanups).await;
+        }
+        cleanups.join_all().await;
         result
     }
 
     /// The workers that answer `/health` right now, not counting those that failed in the
     /// last few seconds. Those that fail the probe are remembered as dead.
     async fn live_workers(&self) -> Vec<String> {
-        let probes = self
-            .workers
-            .iter()
-            .filter(|worker| !self.is_dead(worker))
-            .map(|worker| {
-                let request = self
-                    .client
-                    .get(format!("{worker}/health"))
-                    .timeout(PROBE_TIMEOUT);
-                async move {
-                    let healthy = matches!(request.send().await, Ok(r) if r.status().is_success());
-                    (worker, healthy)
-                }
+        let mut probes = JoinSet::new();
+        for worker in self.workers.iter().filter(|worker| !self.is_dead(worker)) {
+            let request = self
+                .client
+                .get(format!("{worker}/health"))
+                .timeout(PROBE_TIMEOUT);
+            let worker = worker.clone();
+            probes.spawn(async move {
+                let healthy = matches!(request.send().await, Ok(r) if r.status().is_success());
+                (worker, healthy)
             });
-        let mut live = Vec::new();
-        for (worker, healthy) in futures_util::future::join_all(probes).await {
-            if healthy {
-                live.push(worker.clone());
+        }
+        let mut healthy = HashSet::new();
+        for (worker, ok) in probes.join_all().await {
+            if ok {
+                healthy.insert(worker);
             } else {
-                self.dead
-                    .lock()
-                    .unwrap()
-                    .insert(worker.clone(), Instant::now());
+                self.dead.lock().unwrap().insert(worker, Instant::now());
             }
         }
-        live
+        // Keep the configured order, so tasks land on the same workers from query to query.
+        self.workers
+            .iter()
+            .filter(|worker| healthy.contains(*worker))
+            .cloned()
+            .collect()
     }
 
     async fn run_stages(&self, query: u64, plan: &PhysicalPlan) -> Result<QueryOutput> {
@@ -442,5 +466,59 @@ fn worker_error(url: &str, error: reqwest::Error) -> CoordinatorError {
     CoordinatorError::Worker {
         url: url.to_string(),
         message: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use adapters::MemTable;
+    use common::{DataType, Field, Schema};
+
+    use super::*;
+
+    fn coordinator(workers: usize) -> Coordinator {
+        let schema = Schema::new(vec![
+            Field::qualified("t", "k", DataType::Int64),
+            Field::qualified("t", "v", DataType::Int64),
+        ]);
+        let mut catalog = Catalog::new();
+        let table = MemTable::try_new("t", schema, vec![vec![]; 3]).unwrap();
+        catalog.register(Arc::new(table));
+        let urls = (0..workers)
+            .map(|i| format!("http://127.0.0.1:{}", 7001 + i))
+            .collect();
+        Coordinator::new(catalog, urls)
+    }
+
+    fn logical(coordinator: &Coordinator, sql: &str) -> common::LogicalPlan {
+        plan_sql(sql, &coordinator.catalog).unwrap().plan().clone()
+    }
+
+    #[tokio::test]
+    async fn explain_names_the_planner_that_made_the_plan() {
+        let cluster = coordinator(3);
+        let sql = "SELECT k, sum(v) AS s FROM t GROUP BY k";
+        let (_, source) = cluster.choose_plan(&logical(&cluster, sql)).unwrap();
+        assert_eq!(source, PlanSource::Volcano);
+        let QueryResult::Explain(text) = cluster.query(&format!("EXPLAIN {sql}")).await.unwrap()
+        else {
+            panic!("expected EXPLAIN text");
+        };
+        assert!(text.starts_with("Planner: Volcano"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_volcano_plan_falls_back_and_says_why() {
+        // Without workers the Volcano planner refuses; the hand-written rewrite still plans.
+        let cluster = coordinator(0);
+        let logical = logical(&cluster, "SELECT k FROM t");
+        let (plan, source) = cluster.choose_plan(&logical).unwrap();
+        let PlanSource::Fallback(reason) = source else {
+            panic!("expected the fallback, got {source:?}");
+        };
+        assert!(reason.contains("at least one worker"), "{reason}");
+        assert_eq!(plan.schema().unwrap(), logical.schema().unwrap());
     }
 }
