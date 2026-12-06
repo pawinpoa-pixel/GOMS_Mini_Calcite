@@ -77,7 +77,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use arrow::array::{Int64Array, StringArray};
+    use arrow::array::{Array, Int64Array, StringArray};
+    use arrow::compute::concat_batches;
     use common::{DataType, Field, Schema};
 
     use super::*;
@@ -124,7 +125,6 @@ mod tests {
                     .as_any()
                     .downcast_ref::<StringArray>()
                     .unwrap();
-                use arrow::array::Array;
                 for row in 0..batch.num_rows() {
                     let key = (
                         (!a.is_null(row)).then(|| a.value(row)),
@@ -141,5 +141,173 @@ mod tests {
         assert_eq!(locations.len(), 3);
         assert!(hash_partition(&schema, &batches, &[0], 0).is_err());
         assert!(hash_partition(&schema, &batches, &[2], 3).is_err());
+    }
+
+    #[test]
+    fn partitioning_is_stable_across_independent_calls_and_rejects_bad_inputs() {
+        let schema = Schema::new(vec![Field::new("key", DataType::Int64)]).to_arrow();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![Some(1), None, Some(1)]))],
+        )
+        .unwrap();
+        let combined = hash_partition(&schema, &[batch.clone(), batch.clone()], &[0], 4).unwrap();
+        let first = hash_partition(&schema, std::slice::from_ref(&batch), &[0], 4).unwrap();
+        for (combined_bucket, first_bucket) in combined.iter().zip(&first) {
+            let combined_rows: usize = combined_bucket.iter().map(RecordBatch::num_rows).sum();
+            let first_rows: usize = first_bucket.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(combined_rows, first_rows * 2);
+            assert_eq!(combined_bucket.first(), first_bucket.first());
+        }
+
+        assert!(hash_partition(&schema, std::slice::from_ref(&batch), &[], 4).is_err());
+        let other_schema = Schema::new(vec![Field::new("other", DataType::Int64)]).to_arrow();
+        assert!(hash_partition(&other_schema, &[batch], &[0], 4).is_err());
+        assert_eq!(hash_partition(&schema, &[], &[0], 4).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn matching_keys_use_same_buckets_across_different_input_schemas() {
+        let left_schema = Schema::new(vec![
+            Field::new("number", DataType::Int64),
+            Field::new("payload", DataType::Int64),
+            Field::new("text", DataType::Utf8),
+        ])
+        .to_arrow();
+        let right_schema = Schema::new(vec![
+            Field::new("text", DataType::Utf8),
+            Field::new("number", DataType::Int64),
+            Field::new("payload", DataType::Utf8),
+        ])
+        .to_arrow();
+        let left = RecordBatch::try_new(
+            left_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(i64::MIN),
+                    Some(0),
+                    None,
+                    Some(i64::MAX),
+                    Some(0),
+                ])),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])),
+                Arc::new(StringArray::from(vec![
+                    Some(""),
+                    Some("x\0y"),
+                    Some("null"),
+                    None,
+                    Some("x\0y"),
+                ])),
+            ],
+        )
+        .unwrap();
+        let right = RecordBatch::try_new(
+            right_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    None,
+                    Some("null"),
+                    Some("x\0y"),
+                    Some(""),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(i64::MAX),
+                    None,
+                    Some(0),
+                    Some(i64::MIN),
+                ])),
+                Arc::new(StringArray::from(vec!["d", "c", "b", "a"])),
+            ],
+        )
+        .unwrap();
+        let locations = |buckets: Vec<Vec<RecordBatch>>, number: usize, text: usize| {
+            let mut locations = HashMap::new();
+            for (bucket, batches) in buckets.iter().enumerate() {
+                for batch in batches {
+                    let numbers = batch
+                        .column(number)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    let texts = batch
+                        .column(text)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    for row in 0..batch.num_rows() {
+                        let key = (
+                            (!numbers.is_null(row)).then(|| numbers.value(row)),
+                            (!texts.is_null(row)).then(|| texts.value(row).to_owned()),
+                        );
+                        if let Some(previous) = locations.insert(key, bucket) {
+                            assert_eq!(previous, bucket);
+                        }
+                    }
+                }
+            }
+            locations
+        };
+        let left_locations = locations(
+            hash_partition(&left_schema, &[left], &[0, 2], 7).unwrap(),
+            0,
+            2,
+        );
+        let right_locations = locations(
+            hash_partition(&right_schema, &[right], &[1, 0], 7).unwrap(),
+            1,
+            0,
+        );
+        assert_eq!(left_locations.len(), 4);
+        assert_eq!(left_locations, right_locations);
+    }
+
+    #[test]
+    fn skew_and_empty_sliced_batches_preserve_rows_and_payloads() {
+        let schema = Schema::new(vec![
+            Field::new("key", DataType::Int64),
+            Field::new("payload", DataType::Utf8),
+        ])
+        .to_arrow();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![99, 7, 7, 7, 99])),
+                Arc::new(StringArray::from(vec!["before", "a", "b", "c", "after"])),
+            ],
+        )
+        .unwrap();
+        let input = batch.slice(1, 3);
+        let empty = batch.slice(2, 0);
+        for bucket_count in [1, 8] {
+            let buckets =
+                hash_partition(&schema, &[empty.clone(), input.clone()], &[0], bucket_count)
+                    .unwrap();
+            assert_eq!(buckets.len(), bucket_count);
+            let nonempty: Vec<_> = buckets.iter().filter(|bucket| !bucket.is_empty()).collect();
+            assert_eq!(nonempty.len(), 1);
+            assert_eq!(concat_batches(&schema, nonempty[0]).unwrap(), input);
+        }
+        let buckets = hash_partition(&schema, &[empty], &[0], 8).unwrap();
+        assert!(buckets.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn invalid_key_and_later_schema_mismatch_are_reported() {
+        let schema = Schema::new(vec![Field::new("key", DataType::Int64)]).to_arrow();
+        let out_of_range = hash_partition(&schema, &[], &[1], 3).unwrap_err();
+        assert!(
+            out_of_range
+                .to_string()
+                .contains("hash key $1 is out of range")
+        );
+
+        let valid = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
+            .unwrap();
+        let other_schema = Schema::new(vec![Field::new("key", DataType::Utf8)]).to_arrow();
+        let invalid =
+            RecordBatch::try_new(other_schema, vec![Arc::new(StringArray::from(vec!["1"]))])
+                .unwrap();
+        let error = hash_partition(&schema, &[valid, invalid], &[0], 3).unwrap_err();
+        assert!(error.to_string().contains("hash partition schema mismatch"));
     }
 }

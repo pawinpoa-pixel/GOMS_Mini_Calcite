@@ -733,4 +733,27 @@ mod tests {
         assert!(plan_distributed_with_traits(&scan("t"), &|_| Ok(10), 2, &hashed).is_err());
         assert!(plan_distributed(&scan("t"), &|_| Ok(10), 0).is_err());
     }
+
+    #[test]
+    fn collation_prefix_is_reused_but_different_order_is_enforced() {
+        let sorted = scan("t").sort(vec![SortKey::asc(0), SortKey::desc(1)]);
+        let required = TraitSet {
+            convention: Convention::Worker,
+            distribution: Distribution::Singleton,
+            collation: Collation(vec![SortKey::asc(0)]),
+        };
+        let best = plan_distributed_with_traits(&sorted, &|_| Ok(1000), 3, &required).unwrap();
+        assert_eq!(best.plan.explain().matches("Sort").count(), 1);
+        assert_eq!(exchanges(&best.plan), [Distribution::Singleton]);
+
+        let different = TraitSet {
+            collation: Collation(vec![SortKey::desc(0)]),
+            ..required
+        };
+        let best = plan_distributed_with_traits(&sorted, &|_| Ok(1000), 3, &different).unwrap();
+        assert_eq!(best.plan.explain().matches("Sort").count(), 2);
+        assert!(
+            matches!(best.plan, PhysicalPlan::Sort { keys, .. } if keys == different.collation.0)
+        );
+    }
 }

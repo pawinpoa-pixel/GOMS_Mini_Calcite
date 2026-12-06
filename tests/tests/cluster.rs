@@ -178,6 +178,90 @@ async fn shuffle_and_broadcast_join_match_local_execution() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn shuffled_composite_join_preserves_duplicates_and_excludes_null_keys() {
+    let schema = Schema::new(vec![
+        Field::qualified("keys", "a", DataType::Int64),
+        Field::qualified("keys", "b", DataType::Utf8),
+        Field::qualified("keys", "id", DataType::Int64),
+    ]);
+    let batch = |a: Vec<Option<i64>>, b: Vec<Option<&str>>, id: Vec<i64>| {
+        RecordBatch::try_new(
+            schema.to_arrow(),
+            vec![
+                Arc::new(Int64Array::from(a)),
+                Arc::new(StringArray::from(b)),
+                Arc::new(Int64Array::from(id)),
+            ],
+        )
+        .unwrap()
+    };
+    let mut catalog = Catalog::new();
+    catalog.register(Arc::new(
+        MemTable::try_new(
+            "keys",
+            schema.clone(),
+            vec![
+                vec![batch(
+                    vec![Some(1), None],
+                    vec![Some("x"), Some("x")],
+                    vec![1, 2],
+                )],
+                vec![batch(
+                    vec![Some(1), Some(1)],
+                    vec![Some("x"), None],
+                    vec![3, 4],
+                )],
+                vec![batch(
+                    vec![Some(1), Some(2)],
+                    vec![Some("y"), Some("z")],
+                    vec![5, 6],
+                )],
+            ],
+        )
+        .unwrap(),
+    ));
+    let scan = || PhysicalPlan::Scan {
+        table: "keys".into(),
+        schema: schema.clone(),
+    };
+    let exchange = |input, distribution| PhysicalPlan::Exchange {
+        input: Box::new(input),
+        distribution,
+    };
+    let join = |left, right| PhysicalPlan::HashJoin {
+        left: Box::new(left),
+        right: Box::new(right),
+        left_keys: vec![0, 1],
+        right_keys: vec![0, 1],
+        filter: None,
+    };
+    let sort = |input| PhysicalPlan::Sort {
+        input: Box::new(input),
+        keys: vec![SortKey::asc(2), SortKey::asc(5)],
+    };
+    let local = sort(join(scan(), scan()));
+    let expected = exec::collect(&local, &exec::ExecContext::new(catalog.clone())).unwrap();
+    assert_eq!(expected.num_rows(), 6);
+    let shuffled = sort(exchange(
+        join(
+            exchange(scan(), Distribution::Hash(vec![0, 1])),
+            exchange(scan(), Distribution::Hash(vec![0, 1])),
+        ),
+        Distribution::Singleton,
+    ));
+    let cluster = Cluster::start(catalog).await;
+    let (actual, report) = cluster.run_plan(&shuffled).await.unwrap();
+    compare(&actual, &expected).unwrap();
+    assert_eq!(tasks_per_stage(&report), [3, 3, 3, 1]);
+    assert!(
+        cluster
+            .workers
+            .iter()
+            .all(|worker| worker.outputs_held() == 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn shuffled_partial_aggregate_matches_local_execution() {
     let catalog = sales();
     let schema = catalog.get("sales").unwrap().schema().clone();
@@ -342,6 +426,29 @@ async fn errors_reach_the_caller() {
         "{running}"
     );
     assert!(running.to_string().contains("by zero"), "{running}");
+    assert!(
+        cluster
+            .workers
+            .iter()
+            .all(|worker| worker.outputs_held() == 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unavailable_workers_return_an_error() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app =
+            axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let coordinator = Coordinator::new(sales(), vec![url]);
+    let result = coordinator.query("SELECT id FROM sales").await;
+    assert!(
+        matches!(result, Err(CoordinatorError::Unsupported(message)) if message.contains("no worker is alive"))
+    );
+    server.abort();
 }
 
 /// Milestone of stage 6: TPC-H Q6 on three workers gives DuckDB's answer.

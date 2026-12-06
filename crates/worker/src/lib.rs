@@ -187,3 +187,76 @@ async fn forget_query(State(worker): State<Arc<Worker>>, Path(query): Path<u64>)
         .retain(|key, _| key.0 != query);
     StatusCode::NO_CONTENT
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use adapters::CsvTable;
+    use common::task::HashPartitioning;
+    use common::{DataType, Field, PhysicalPlan, Schema};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn repeated_partitioned_task_replaces_output_and_cleanup_is_query_scoped() {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64),
+            Field::new("price", DataType::Float64),
+            Field::new("name", DataType::Utf8),
+            Field::new("day", DataType::Date32),
+        ]);
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("adapters")
+            .join("tests")
+            .join("fixtures")
+            .join("tiny.csv");
+        let mut catalog = Catalog::new();
+        catalog.register(Arc::new(
+            CsvTable::try_new("tiny", path, schema.clone()).unwrap(),
+        ));
+        let worker = Arc::new(Worker::new(catalog));
+        let request = TaskRequest {
+            query: 1,
+            stage: 2,
+            task: 3,
+            plan: PhysicalPlan::Scan {
+                table: "tiny".into(),
+                schema,
+            },
+            partition: Some(0),
+            output_partitioning: Some(HashPartitioning {
+                keys: vec![0],
+                buckets: 4,
+            }),
+            inputs: vec![],
+        };
+        assert_eq!(worker.run_task(request.clone()).await.unwrap().rows, 3);
+        let first = worker.outputs.lock().unwrap().clone();
+        assert_eq!(first.len(), 4);
+        assert_eq!(
+            first
+                .values()
+                .flat_map(|bytes| ipc::decode(bytes).unwrap().1)
+                .map(|batch| batch.num_rows())
+                .sum::<usize>(),
+            3
+        );
+        assert_eq!(worker.run_task(request.clone()).await.unwrap().rows, 3);
+        assert_eq!(*worker.outputs.lock().unwrap(), first);
+        let other_query = TaskRequest {
+            query: 2,
+            ..request
+        };
+        worker.run_task(other_query).await.unwrap();
+        assert_eq!(worker.outputs_held(), 8);
+        assert_eq!(
+            forget_query(State(worker.clone()), Path(1)).await,
+            StatusCode::NO_CONTENT
+        );
+        let remaining = worker.outputs.lock().unwrap();
+        assert_eq!(remaining.len(), 4);
+        assert!(remaining.keys().all(|key| key.0 == 2));
+    }
+}
