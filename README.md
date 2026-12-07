@@ -157,16 +157,18 @@ cargo run --release -p bench -- --data data/sf0.1 --out docs/benchmarks.md
 
 What the SF 0.1 numbers show:
 
-- **Planning is negligible.** It takes 0.1–2 ms, against 4–110 ms to execute. The Volcano
-  planner costs about 0.1–0.6 ms more than the naive one, and the distributed planner about
-  twice that.
+- **Queries take 3–18 ms.** The local engine uses several cores: each partition of a
+  table is read on its own thread, a join computes its two inputs at the same time, and a
+  large GROUP BY is split over threads. Planning takes 0.1–2 ms of that; the Volcano
+  planner costs about 0.1–0.5 ms more than the naive one.
 - **Volcano and naive run about equally fast locally.** The rewrite rules already pick good
-  plans for these queries, so the cost-based search has little left to improve.
+  plans for these queries, and the executor builds each hash table on the smaller input
+  whatever the plan says, so the cost-based search has little left to improve.
 - **More workers do not make queries faster here.** The workers are processes on one
   machine that share its CPU, and each query reads only 0.1 GB, so adding workers adds
-  HTTP and shuffle work but no extra compute. Q3 is the exception (56 → 42 ms from 1 to 3
-  workers). Speed-ups need workers on separate machines or a larger scale factor.
-- **Recovery is cheap.** Losing a worker mid-query adds at most about 15 ms, and the rows
+  HTTP and shuffle work but no extra compute. Speed-ups need workers on separate machines
+  or a larger scale factor.
+- **Recovery is cheap.** Losing a worker mid-query adds at most about 10 ms, and the rows
   always match.
 
 ## PostgreSQL

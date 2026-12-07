@@ -476,6 +476,12 @@ mod tests {
         )
     }
 
+    /// A scan with a filter: estimated to keep a quarter of its rows, yet still to match
+    /// every key value, so joining it early makes the intermediate results smaller.
+    fn filtered(name: &str) -> LogicalPlan {
+        scan(name).filter(Expr::binary(BinaryOp::Gt, Expr::col(0), Expr::lit(0_i64)))
+    }
+
     #[test]
     fn swaps_build_side_and_restores_column_order() {
         let logical = scan("small").join(
@@ -527,8 +533,8 @@ mod tests {
         let eq = |a, b| Expr::binary(BinaryOp::Eq, Expr::col(a), Expr::col(b));
         let logical = scan("a")
             .join(scan("b"), eq(0, 1))
-            .join(scan("c"), eq(1, 2));
-        let rows = |name: &str| Ok(if name == "c" { 1 } else { 1000 });
+            .join(filtered("c"), eq(1, 2));
+        let rows = |name: &str| Ok(if name == "c" { 100 } else { 1000 });
         let alternative = associate_right(&logical).unwrap().unwrap();
         assert_eq!(alternative.schema().unwrap(), logical.schema().unwrap());
         let chosen = plan(&logical, &rows).unwrap();
@@ -618,9 +624,9 @@ mod tests {
         // create the cheaper A-C intermediate result.
         let logical = scan("a")
             .join(scan("b"), eq(0, 1))
-            .join(scan("c"), eq(0, 2));
+            .join(filtered("c"), eq(0, 2));
         assert!(associate_right(&logical).unwrap().is_none());
-        let rows = |name: &str| Ok(if name == "c" { 1 } else { 1000 });
+        let rows = |name: &str| Ok(if name == "c" { 100 } else { 1000 });
         let best = plan(&logical, &rows).unwrap();
         let baseline = estimate(&crate::to_physical(&logical).unwrap(), &rows).unwrap();
         assert!(best.estimate.cost.total() < baseline.cost.total());
@@ -649,9 +655,14 @@ mod tests {
         let eq = |a, b| Expr::binary(BinaryOp::Eq, Expr::col(a), Expr::col(b));
         let mut logical = scan("a");
         for (index, name) in ["b", "c", "d", "e", "f"].into_iter().enumerate() {
-            logical = logical.join(scan(name), eq(0, index + 1));
+            let input = if name == "c" {
+                filtered(name)
+            } else {
+                scan(name)
+            };
+            logical = logical.join(input, eq(0, index + 1));
         }
-        let rows = |name: &str| Ok(if name == "c" { 1 } else { 100 });
+        let rows = |_: &str| Ok(100);
         let best = plan(&logical, &rows).unwrap();
         let baseline = estimate(&crate::to_physical(&logical).unwrap(), &rows).unwrap();
         assert!(best.estimate.cost.total() < baseline.cost.total());

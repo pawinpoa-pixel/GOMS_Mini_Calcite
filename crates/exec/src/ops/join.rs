@@ -1,18 +1,23 @@
 //! Hash join (inner equi-join).
 //!
-//! 1. **Build**: put every row of the right input in a hash table, keyed by its join-key
-//!    values.
-//! 2. **Probe**: for each left row, look its key up and pair it with every matching right
-//!    row.
+//! 1. **Build**: put every row of one input in a hash table, keyed by its join-key values.
+//! 2. **Probe**: for each row of the other input, look its key up and pair it with every
+//!    matching build row.
+//!
+//! Both inputs are already fully computed when the join starts, so the build side is
+//! chosen at run time: the input with fewer rows, whatever the plan says. That keeps the
+//! hash table small even when the planner's row estimates are wrong. The output columns
+//! are always the left input's, then the right input's.
 //!
 //! The keys of a row are encoded with Arrow's `RowConverter` into one byte string. That
 //! gives a single hashable, comparable key for any number of key columns of any type.
 //! Matching rows are gathered with `take`, one column at a time, so the output is built
 //! with vectorized copies rather than row by row.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
-use arrow::array::{ArrayRef, UInt32Array};
+use arrow::array::{Array, ArrayRef, UInt32Array};
+use arrow::buffer::NullBuffer;
 use arrow::compute::{concat_batches, filter_record_batch, take};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
@@ -21,6 +26,7 @@ use common::Expr;
 
 use crate::error::{ExecError, Result};
 use crate::eval::evaluate_predicate;
+use crate::hash::KeyMap;
 use crate::ops::make_batch;
 
 pub struct JoinSpec<'a> {
@@ -31,84 +37,138 @@ pub struct JoinSpec<'a> {
     pub schema: &'a SchemaRef,
 }
 
+/// Marks the end of a chain in [`BuildTable::next`].
+const NONE: u32 = u32::MAX;
+
 pub fn hash_join(
     left: Vec<RecordBatch>,
     right: Vec<RecordBatch>,
-    right_schema: &SchemaRef,
     spec: &JoinSpec,
 ) -> Result<Vec<RecordBatch>> {
-    let build = concat_batches(right_schema, &right)?;
-    if build.num_rows() == 0 {
+    let rows = |batches: &[RecordBatch]| batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+    let (left_rows, right_rows) = (rows(&left), rows(&right));
+    if left_rows == 0 || right_rows == 0 {
         return Ok(Vec::new());
     }
+    if u32::try_from(left_rows.max(right_rows)).is_err() {
+        return Err(ExecError::Unsupported(
+            "a join input with more than 4 billion rows".into(),
+        ));
+    }
+
+    // Build on the smaller input. On a tie keep the plan's choice, the right input.
+    let swapped = left_rows < right_rows;
+    let (build, probe, build_keys, probe_keys) = if swapped {
+        (left, right, spec.left_keys, spec.right_keys)
+    } else {
+        (right, left, spec.right_keys, spec.left_keys)
+    };
+    let build = concat_batches(&build[0].schema(), &build)?;
 
     let mut output = Vec::new();
-    if spec.left_keys.is_empty() {
-        // No equality keys: every left row matches every right row (a cross product).
-        let right_rows = build.num_rows() as u32;
-        for batch in &left {
+    let mut emit = |probe: &RecordBatch, probe_idx: Vec<u32>, build_idx: Vec<u32>| {
+        let (probe_idx, build_idx) = (UInt32Array::from(probe_idx), UInt32Array::from(build_idx));
+        let (left, left_idx, right, right_idx) = if swapped {
+            (&build, &build_idx, probe, &probe_idx)
+        } else {
+            (probe, &probe_idx, &build, &build_idx)
+        };
+        push_matches(&mut output, (left, left_idx), (right, right_idx), spec)
+    };
+
+    if build_keys.is_empty() {
+        // No equality keys: every probe row matches every build row (a cross product).
+        let build_rows = build.num_rows() as u32;
+        for batch in &probe {
             let rows = batch.num_rows() as u32;
-            let left_idx = (0..rows).flat_map(|l| std::iter::repeat_n(l, right_rows as usize));
-            let right_idx = (0..rows).flat_map(|_| 0..right_rows);
-            let pairs = (left_idx.collect(), right_idx.collect());
-            push_matches(&mut output, batch, &build, pairs, spec)?;
+            let probe_idx = (0..rows)
+                .flat_map(|p| std::iter::repeat_n(p, build_rows as usize))
+                .collect();
+            let build_idx = (0..rows).flat_map(|_| 0..build_rows).collect();
+            emit(batch, probe_idx, build_idx)?;
         }
         return Ok(output);
     }
 
-    let converter = key_converter(&left, &build, spec)?;
-    let build_keys = converter.convert_columns(&columns(&build, spec.right_keys))?;
-    let build_valid = valid_keys(&build, spec.right_keys);
+    let converter = key_converter(&build, build_keys, &probe[0], probe_keys)?;
+    let encoded = converter.convert_columns(&columns(&build, build_keys))?;
+    let table = BuildTable::new(&encoded, key_nulls(&build, build_keys).as_ref());
 
-    // Key bytes → the right rows with that key.
-    let mut table: HashMap<&[u8], Vec<u32>> = HashMap::new();
-    for (row, key) in build_keys.iter().enumerate() {
-        if build_valid[row] {
-            table.entry(key.data()).or_default().push(row as u32);
-        }
-    }
-
-    for batch in &left {
-        let probe_keys: Rows = converter.convert_columns(&columns(batch, spec.left_keys))?;
-        let probe_valid = valid_keys(batch, spec.left_keys);
-        let (mut left_idx, mut right_idx) = (Vec::new(), Vec::new());
-        for (row, key) in probe_keys.iter().enumerate() {
-            if !probe_valid[row] {
+    for batch in &probe {
+        let probe_encoded: Rows = converter.convert_columns(&columns(batch, probe_keys))?;
+        let nulls = key_nulls(batch, probe_keys);
+        let (mut probe_idx, mut build_idx) = (Vec::new(), Vec::new());
+        for (row, key) in probe_encoded.iter().enumerate() {
+            if nulls.as_ref().is_some_and(|n| n.is_null(row)) {
                 continue;
             }
-            if let Some(matches) = table.get(key.data()) {
-                left_idx.extend(std::iter::repeat_n(row as u32, matches.len()));
-                right_idx.extend_from_slice(matches);
+            let mut next = table.first(key.data());
+            while next != NONE {
+                probe_idx.push(row as u32);
+                build_idx.push(next);
+                next = table.next[next as usize];
             }
         }
-        push_matches(&mut output, batch, &build, (left_idx, right_idx), spec)?;
+        if !probe_idx.is_empty() {
+            emit(batch, probe_idx, build_idx)?;
+        }
     }
     Ok(output)
+}
+
+/// Build rows grouped by key, without one allocation per key: the map holds the first row
+/// with each key, and `next[row]` the following row with the same key (or [`NONE`]). Rows
+/// of a key are chained in increasing order, so matches come out in input order.
+struct BuildTable<'a> {
+    first: KeyMap<&'a [u8], u32>,
+    next: Vec<u32>,
+}
+
+impl<'a> BuildTable<'a> {
+    fn new(keys: &'a Rows, nulls: Option<&NullBuffer>) -> Self {
+        let mut first = KeyMap::default();
+        first.reserve(keys.num_rows());
+        let mut next = vec![NONE; keys.num_rows()];
+        // Insert from the last row to the first, so each chain starts at its lowest row.
+        for row in (0..keys.num_rows()).rev() {
+            // In SQL `NULL = NULL` is not true, so a row with a NULL key never matches.
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                continue;
+            }
+            match first.entry(keys.row(row).data()) {
+                Entry::Occupied(mut head) => next[row] = head.insert(row as u32),
+                Entry::Vacant(slot) => {
+                    slot.insert(row as u32);
+                }
+            }
+        }
+        BuildTable { first, next }
+    }
+
+    /// The first build row with `key`, or [`NONE`].
+    fn first(&self, key: &[u8]) -> u32 {
+        self.first.get(key).copied().unwrap_or(NONE)
+    }
 }
 
 /// A converter for the key columns. Both sides must have the same key types, so that equal
 /// values get equal byte strings.
 fn key_converter(
-    left: &[RecordBatch],
     build: &RecordBatch,
-    spec: &JoinSpec,
+    build_keys: &[usize],
+    probe: &RecordBatch,
+    probe_keys: &[usize],
 ) -> Result<RowConverter> {
-    let right_types: Vec<_> = spec
-        .right_keys
-        .iter()
-        .map(|&k| build.schema().field(k).data_type().clone())
-        .collect();
-    if let Some(batch) = left.first() {
-        for (l, r) in spec.left_keys.iter().zip(&right_types) {
-            let left_type = batch.schema().field(*l).data_type().clone();
-            if &left_type != r {
-                return Err(ExecError::Unsupported(format!(
-                    "join keys of different types: {left_type} and {r}"
-                )));
-            }
+    let mut fields = Vec::with_capacity(build_keys.len());
+    for (&b, &p) in build_keys.iter().zip(probe_keys) {
+        let (build_type, probe_type) = (build.column(b).data_type(), probe.column(p).data_type());
+        if build_type != probe_type {
+            return Err(ExecError::Unsupported(format!(
+                "join keys of different types: {probe_type} and {build_type}"
+            )));
         }
+        fields.push(SortField::new(build_type.clone()));
     }
-    let fields = right_types.into_iter().map(SortField::new).collect();
     Ok(RowConverter::new(fields)?)
 }
 
@@ -116,41 +176,28 @@ fn columns(batch: &RecordBatch, keys: &[usize]) -> Vec<ArrayRef> {
     keys.iter().map(|&k| batch.column(k).clone()).collect()
 }
 
-/// For each row, whether all its key values are non-NULL. In SQL `NULL = NULL` is not true,
-/// so a row with a NULL key never matches.
-fn valid_keys(batch: &RecordBatch, keys: &[usize]) -> Vec<bool> {
-    let mut valid = vec![true; batch.num_rows()];
-    for &key in keys {
-        let column = batch.column(key);
-        if column.null_count() > 0 {
-            for (row, ok) in valid.iter_mut().enumerate() {
-                *ok &= column.is_valid(row);
-            }
-        }
-    }
-    valid
+/// The rows where some key is NULL, or `None` if no key column has NULLs.
+fn key_nulls(batch: &RecordBatch, keys: &[usize]) -> Option<NullBuffer> {
+    keys.iter().fold(None, |nulls, &key| {
+        NullBuffer::union(nulls.as_ref(), batch.column(key).logical_nulls().as_ref())
+    })
 }
 
 /// Builds the output rows for matched `(left row, right row)` pairs and applies the join's
 /// extra filter.
 fn push_matches(
     output: &mut Vec<RecordBatch>,
-    left: &RecordBatch,
-    right: &RecordBatch,
-    (left_idx, right_idx): (Vec<u32>, Vec<u32>),
+    (left, left_idx): (&RecordBatch, &UInt32Array),
+    (right, right_idx): (&RecordBatch, &UInt32Array),
     spec: &JoinSpec,
 ) -> Result<()> {
-    if left_idx.is_empty() {
-        return Ok(());
-    }
     let rows = left_idx.len();
-    let (left_idx, right_idx) = (UInt32Array::from(left_idx), UInt32Array::from(right_idx));
     let mut columns = Vec::with_capacity(left.num_columns() + right.num_columns());
     for column in left.columns() {
-        columns.push(take(column, &left_idx, None)?);
+        columns.push(take(column, left_idx, None)?);
     }
     for column in right.columns() {
-        columns.push(take(column, &right_idx, None)?);
+        columns.push(take(column, right_idx, None)?);
     }
     let mut joined = make_batch(spec.schema, columns, rows)?;
     if let Some(filter) = spec.filter {

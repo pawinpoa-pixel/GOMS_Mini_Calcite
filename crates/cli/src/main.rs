@@ -48,7 +48,8 @@ struct Args {
     #[arg(long)]
     no_optimize: bool,
 
-    /// Use the experimental local cost-based planner
+    /// Use the Volcano cost-based planner, which also picks the join order (the
+    /// coordinator always uses it)
     #[arg(long, conflicts_with = "coordinator")]
     volcano: bool,
 

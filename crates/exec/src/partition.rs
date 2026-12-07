@@ -7,6 +7,7 @@ use arrow::record_batch::RecordBatch;
 use arrow::row::{RowConverter, SortField};
 
 use crate::error::{ExecError, Result};
+use crate::hash::hash_bytes;
 
 /// Split batches into deterministic hash buckets. Equal keys always go to the same bucket.
 pub fn hash_partition(
@@ -48,7 +49,7 @@ pub fn hash_partition(
             let index = u32::try_from(index).map_err(|_| {
                 ExecError::Unsupported("hash partition batch exceeds u32 row indices".into())
             })?;
-            indices[(stable_hash(row.data()) % buckets as u64) as usize].push(index);
+            indices[(hash_bytes(row.data()) % buckets as u64) as usize].push(index);
         }
         for (bucket, indices) in indices.into_iter().enumerate() {
             if indices.is_empty() {
@@ -64,12 +65,6 @@ pub fn hash_partition(
         }
     }
     Ok(output)
-}
-
-fn stable_hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-    })
 }
 
 #[cfg(test)]

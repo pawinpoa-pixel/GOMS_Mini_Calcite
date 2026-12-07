@@ -48,10 +48,11 @@ pub enum PhysicalPlan {
         names: Vec<String>,
     },
 
-    /// Inner equi-join. A hash table is built from the **right** input and probed with each
-    /// left row. Rows match when `left[left_keys[i]] == right[right_keys[i]]` for every `i`
-    /// (indices local to each input) and the optional `filter`, over the combined row,
-    /// is true. Output: the left columns followed by the right columns.
+    /// Inner equi-join. The planner puts the input it expects to be smaller on the
+    /// **right**, as the hash table's build side; the executor builds on whichever input
+    /// turns out smaller. Rows match when `left[left_keys[i]] == right[right_keys[i]]`
+    /// for every `i` (indices local to each input) and the optional `filter`, over the
+    /// combined row, is true. Output: the left columns followed by the right columns.
     HashJoin {
         left: Box<PhysicalPlan>,
         right: Box<PhysicalPlan>,

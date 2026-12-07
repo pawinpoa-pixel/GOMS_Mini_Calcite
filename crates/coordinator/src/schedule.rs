@@ -1,8 +1,9 @@
-//! Runs a query's stages on the workers, one stage after another.
+//! Runs a query's stages on the workers, in order.
 //!
-//! All tasks of a stage run at the same time, each on live worker `task % live.len()`, and
-//! the next stage starts when they have all finished. Each task's output stays on its
-//! worker until the query ends; the tasks of the next stage fetch it from there.
+//! All tasks of a stage run at the same time, each on live worker `task % live.len()`. A
+//! stage starts when the stages it reads have finished; consecutive stages that do not read
+//! each other (such as the scans feeding a join) run at the same time. Each task's output
+//! stays on its worker until the query ends; the tasks of later stages fetch it from there.
 //!
 //! If a worker dies mid-query, the coordinator probes every worker's `/health`, drops the
 //! dead ones, and re-runs the finished tasks whose output was on a dead worker (oldest
@@ -277,7 +278,7 @@ impl Coordinator {
         }
     }
 
-    /// Re-runs tasks lost with a dead worker, then runs the next stage, or fetches the
+    /// Re-runs tasks lost with a dead worker, then runs the next stages, or fetches the
     /// result once every stage is done (`Some`).
     async fn step(
         &self,
@@ -302,20 +303,35 @@ impl Coordinator {
                 slot.2 = rows;
             }
         }
-        if let Some(stage) = stages.get(reports.len()) {
-            let all: Vec<usize> = (0..self.partitions(stage)?.len()).collect();
-            let done = self
-                .run_tasks(query, stage, stages, reports, &all, live)
-                .await?;
-            let partitions = self.partitions(stage)?;
-            let mut tasks = vec![(String::new(), None, 0); partitions.len()];
-            for (task, worker, rows) in done {
-                tasks[task] = (worker, partitions[task], rows);
+        let first = reports.len();
+        if first < stages.len() {
+            // The next stages that read only finished stages run together.
+            let ready: Vec<&Stage> = stages[first..]
+                .iter()
+                .take_while(|stage| stage.inputs.iter().all(|&input| input < first))
+                .collect();
+            let mut running = JoinSet::new();
+            let mut partitions = Vec::with_capacity(ready.len());
+            for stage in &ready {
+                let stage_partitions = self.partitions(stage)?;
+                let all: Vec<usize> = (0..stage_partitions.len()).collect();
+                self.spawn_tasks(&mut running, query, stage, stages, reports, &all, live)?;
+                partitions.push(stage_partitions);
             }
-            reports.push(StageReport {
-                stage: stage.id,
-                tasks,
-            });
+            let mut done: Vec<Vec<(String, Option<usize>, usize)>> = partitions
+                .iter()
+                .map(|p| vec![(String::new(), None, 0); p.len()])
+                .collect();
+            for (stage, task, worker, rows) in finish(running).await? {
+                let at = stage - first;
+                done[at][task] = (worker, partitions[at][task], rows);
+            }
+            for (stage, tasks) in ready.iter().zip(done) {
+                reports.push(StageReport {
+                    stage: stage.id,
+                    tasks,
+                });
+            }
             return Ok(None);
         }
         // The last stage is the root and has a single task.
@@ -348,8 +364,29 @@ impl Coordinator {
         tasks: &[usize],
         live: &[String],
     ) -> Result<Vec<(usize, String, usize)>> {
-        let partitions = self.partitions(stage)?;
         let mut running = JoinSet::new();
+        self.spawn_tasks(&mut running, query, stage, stages, reports, tasks, live)?;
+        Ok(finish(running)
+            .await?
+            .into_iter()
+            .map(|(_, task, worker, rows)| (task, worker, rows))
+            .collect())
+    }
+
+    /// Starts the given tasks of `stage` on the live workers. Each reports
+    /// `(stage, task, worker, rows)` when done. `reports` holds the stages it reads.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_tasks(
+        &self,
+        running: &mut JoinSet<Result<TaskDone>>,
+        query: u64,
+        stage: &Stage,
+        stages: &[Stage],
+        reports: &[StageReport],
+        tasks: &[usize],
+        live: &[String],
+    ) -> Result<()> {
+        let partitions = self.partitions(stage)?;
         for &task in tasks {
             let partition = partitions[task];
             let worker = live[task % live.len()].clone();
@@ -398,19 +435,28 @@ impl Coordinator {
             let client = self.client.clone();
             let dead = self.dead.clone();
             let timeout = self.task_timeout;
+            let id = stage.id;
             running.spawn(async move {
                 let rows = post_task(&client, &worker, &request, timeout, &dead)
                     .await?
                     .rows;
-                Ok::<_, CoordinatorError>((task, worker, rows))
+                Ok((id, task, worker, rows))
             });
         }
-        let mut done = Vec::with_capacity(tasks.len());
-        while let Some(result) = running.join_next().await {
-            done.push(result.expect("task panicked")?);
-        }
-        Ok(done)
+        Ok(())
     }
+}
+
+/// `(stage, task, worker, rows)` for a finished task.
+type TaskDone = (usize, usize, String, usize);
+
+/// Waits for every started task. Fails with the first error.
+async fn finish(mut running: JoinSet<Result<TaskDone>>) -> Result<Vec<TaskDone>> {
+    let mut done = Vec::with_capacity(running.len());
+    while let Some(result) = running.join_next().await {
+        done.push(result.expect("task panicked")?);
+    }
+    Ok(done)
 }
 
 /// Where task `task` of the stage in `report` keeps its output.

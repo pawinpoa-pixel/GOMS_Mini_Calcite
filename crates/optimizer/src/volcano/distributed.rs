@@ -10,7 +10,8 @@
 //! - A hash join needs both inputs `Hash` on its keys, or one input broadcast to every
 //!   worker; the alternative of gathering both on one worker is also costed.
 //! - An aggregate runs on gathered rows, on rows already hashed by (some of) its group
-//!   columns, after a shuffle by its group columns, or as partial then final.
+//!   columns, after a shuffle by its group columns, or as partial then final (AVG as a
+//!   partial SUM and COUNT, divided after the final step).
 //! - Sort, TopN and Limit need `Singleton`; so does the root.
 //! - A required collation is enforced with a Sort unless the plan already has it.
 //!
@@ -21,8 +22,8 @@
 //! hashed together), which the coordinator checks before running.
 
 use common::{
-    AggregateCall, AggregateFunction, AggregateMode, Collation, CommonError, Convention,
-    Distribution, Expr, PhysicalPlan, Result, TraitSet,
+    AggregateCall, AggregateFunction, AggregateMode, BinaryOp, Collation, CommonError, Convention,
+    DataType, Distribution, Expr, PhysicalPlan, Result, TraitSet,
 };
 
 use super::{BestPlan, plan_with_traits};
@@ -100,6 +101,7 @@ pub fn plan_distributed_with_traits(
         plan: chosen.plan,
         estimate: Estimate {
             rows: chosen.rows,
+            distinct: chosen.rows,
             cost: chosen.cost,
         },
     })
@@ -555,12 +557,28 @@ impl<F: Fn(&str) -> Result<u64>> Planner<'_, F> {
         own: Cost,
         found: &mut Vec<Candidate>,
     ) -> Result<()> {
-        // AVG cannot be merged from partial results.
-        if aggs.iter().any(|a| a.func == AggregateFunction::Avg) {
-            return Ok(());
-        }
         let groups = group_by.len();
-        let final_aggs: Vec<AggregateCall> = aggs
+        // AVG cannot be merged from partial averages, so it runs as a partial SUM and COUNT,
+        // which are merged, and a Project divides them at the end.
+        let mut partial_aggs = Vec::new();
+        let mut columns = Vec::new();
+        for call in aggs {
+            let at = groups + partial_aggs.len();
+            if call.func == AggregateFunction::Avg {
+                let part = |func, suffix| {
+                    AggregateCall::new(func, call.arg, format!("{}${suffix}", call.name))
+                };
+                partial_aggs.push(part(AggregateFunction::Sum, "sum"));
+                partial_aggs.push(part(AggregateFunction::Count, "count"));
+                let float = |column| Expr::cast(Expr::col(column), DataType::Float64);
+                columns.push(Expr::binary(BinaryOp::Divide, float(at), float(at + 1)));
+            } else {
+                partial_aggs.push(call.clone());
+                columns.push(Expr::col(at));
+            }
+        }
+        let averages = partial_aggs.len() != aggs.len();
+        let final_aggs: Vec<AggregateCall> = partial_aggs
             .iter()
             .enumerate()
             .map(|(i, call)| AggregateCall::new(call.func, Some(groups + i), call.name.clone()))
@@ -575,7 +593,7 @@ impl<F: Fn(&str) -> Result<u64>> Planner<'_, F> {
                 plan: PhysicalPlan::HashAggregate {
                     input: Box::new(c.plan.clone()),
                     group_by: group_by.to_vec(),
-                    aggs: aggs.to_vec(),
+                    aggs: partial_aggs.clone(),
                     mode: AggregateMode::Partial,
                 },
                 distribution: Distribution::Any,
@@ -589,15 +607,31 @@ impl<F: Fn(&str) -> Result<u64>> Planner<'_, F> {
             for distribution in finals {
                 let moved = self.enforce(&partial, &distribution)?;
                 let merge = cpu(partial_rows);
+                let mut plan = PhysicalPlan::HashAggregate {
+                    input: Box::new(moved.plan),
+                    group_by: (0..groups).collect(),
+                    aggs: final_aggs.clone(),
+                    mode: AggregateMode::Final,
+                };
+                if averages {
+                    // The group columns stay first, so a hash distribution on them holds.
+                    let schema = plan.schema()?;
+                    let names = schema.fields()[..groups]
+                        .iter()
+                        .map(|field| field.name.clone())
+                        .chain(aggs.iter().map(|call| call.name.clone()))
+                        .collect();
+                    let exprs = (0..groups).map(Expr::col).chain(columns.clone()).collect();
+                    plan = PhysicalPlan::Project {
+                        input: Box::new(plan),
+                        exprs,
+                        names,
+                    };
+                }
                 keep(
                     found,
                     Candidate {
-                        plan: PhysicalPlan::HashAggregate {
-                            input: Box::new(moved.plan),
-                            group_by: (0..groups).collect(),
-                            aggs: final_aggs.clone(),
-                            mode: AggregateMode::Final,
-                        },
+                        plan,
                         cost: moved.cost + self.spread(merge, &distribution),
                         distribution,
                         rows: out_rows,

@@ -8,7 +8,9 @@ pub use context::ExecContext;
 pub use error::{ExecError, Result};
 
 pub mod execute;
+pub mod hash;
 pub mod ipc;
 pub mod ops;
+mod parallel;
 pub mod partition;
 pub use execute::{collect, execute};

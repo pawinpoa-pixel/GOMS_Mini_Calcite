@@ -402,13 +402,27 @@ async fn a_hung_worker_is_given_up_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn avg_runs_on_hashed_groups() {
+async fn avg_runs_as_partial_sum_and_count() {
     let cluster = Cluster::start(sales()).await;
     let sql = "SELECT region, avg(price) AS mean FROM sales GROUP BY region ORDER BY region";
     let (rows, output) = cluster.run(sql).await.unwrap();
     compare(&rows, &run_sql(sql, &sales()).unwrap().0).unwrap();
-    // AVG cannot be merged from partial results, so the rows are shuffled by region.
+    // Partial averages cannot be merged, so each partition sums and counts its prices,
+    // and the final step adds those up by region and divides.
     assert_eq!(tasks_per_stage(&output), [3, 3, 1]);
+    let QueryResult::Explain(explain) = cluster
+        .coordinator
+        .query(&format!("EXPLAIN {sql}"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected EXPLAIN text");
+    };
+    assert!(explain.contains("mode=[partial]"), "{explain}");
+    assert!(
+        explain.contains("mode=[partial], group=[$0], mean$sum=[SUM($1)], mean$count=[COUNT($1)]"),
+        "{explain}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -480,7 +494,8 @@ async fn planner_chosen_exchanges_match_duckdb_on_three_workers() {
     }
     let catalog = Catalog::tpch(&dir, Format::Parquet).unwrap();
     let cluster = Cluster::start(catalog.clone()).await;
-    for name in ["q3", "q5", "q6", "q10"] {
+    // Q1 also checks AVG, which runs as a partial SUM and COUNT on each worker.
+    for name in ["q1", "q3", "q5", "q6", "q10"] {
         let sql = query_text(name);
         let schema = sql::plan_sql(&sql, &catalog)
             .unwrap()
@@ -506,7 +521,10 @@ async fn planner_chosen_exchanges_match_duckdb_on_three_workers() {
             explain.contains("Exchange(distribution=[singleton])"),
             "{name}: {explain}"
         );
-        if name != "q6" {
+        // Q3 and Q5 join a large table with small ones, which pays off to partition. Q10's
+        // joined rows at SF 0.01 are few but wide, so gathering them on one worker can be
+        // cheaper than moving them twice, and Q6 has no join.
+        if matches!(name, "q3" | "q5") {
             assert!(
                 explain.contains("distribution=[hash")
                     || explain.contains("distribution=[broadcast"),

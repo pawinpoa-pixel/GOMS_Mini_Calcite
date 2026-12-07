@@ -15,12 +15,19 @@ pub fn project(
 ) -> Result<Vec<RecordBatch>> {
     input
         .iter()
-        .map(|batch| {
-            let columns = exprs
-                .iter()
-                .map(|e| evaluate(e, batch))
-                .collect::<Result<_>>()?;
-            make_batch(schema, columns, batch.num_rows())
-        })
+        .map(|batch| project_batch(batch, exprs, schema))
         .collect()
+}
+
+/// The expressions evaluated over one batch.
+pub fn project_batch(
+    batch: &RecordBatch,
+    exprs: &[Expr],
+    schema: &SchemaRef,
+) -> Result<RecordBatch> {
+    let columns = exprs
+        .iter()
+        .map(|e| evaluate(e, batch))
+        .collect::<Result<_>>()?;
+    make_batch(schema, columns, batch.num_rows())
 }

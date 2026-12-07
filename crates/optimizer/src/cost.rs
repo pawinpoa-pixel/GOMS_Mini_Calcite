@@ -43,6 +43,11 @@ impl std::ops::Add for Cost {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Estimate {
     pub rows: f64,
+    /// An upper bound on the distinct values of a column of the output, standing in for
+    /// the distinct-value statistics the catalog does not have: the rows before any
+    /// filter. A filter removes rows but leaves most of the key values a later join
+    /// matches against.
+    pub distinct: f64,
     pub cost: Cost,
 }
 
@@ -54,6 +59,7 @@ pub fn estimate(plan: &PhysicalPlan, rows: &impl Fn(&str) -> Result<u64>) -> Res
             let n = rows(table)? as f64;
             Estimate {
                 rows: n,
+                distinct: n,
                 cost: Cost {
                     cpu: 0.0,
                     io: n,
@@ -66,6 +72,7 @@ pub fn estimate(plan: &PhysicalPlan, rows: &impl Fn(&str) -> Result<u64>) -> Res
             Estimate {
                 rows: input.rows * 0.25,
                 cost: input.cost + Cost::cpu(input.rows),
+                ..input
             }
         }
         PhysicalPlan::Project { input, exprs, .. } => {
@@ -77,8 +84,8 @@ pub fn estimate(plan: &PhysicalPlan, rows: &impl Fn(&str) -> Result<u64>) -> Res
                 0.1
             };
             Estimate {
-                rows: input.rows,
                 cost: input.cost + Cost::cpu(input.rows * per_row),
+                ..input
             }
         }
         PhysicalPlan::HashJoin {
@@ -93,8 +100,11 @@ pub fn estimate(plan: &PhysicalPlan, rows: &impl Fn(&str) -> Result<u64>) -> Res
             let pairs = if left_keys.is_empty() {
                 left.rows * right.rows
             } else {
-                // Without distinct-value statistics, use a conservative fixed guess.
-                left.rows * right.rows * 0.1
+                // The textbook estimate |L| * |R| / distinct key values. In a key /
+                // foreign-key join, the usual kind, the key's distinct values are the rows
+                // of the smaller (key) side before filters, so each row of the other side
+                // finds about one match, and a filter on the key side keeps its fraction.
+                left.rows * right.rows / left.distinct.min(right.distinct).max(1.0)
             };
             let output = if filter.is_some() {
                 pairs * 0.25
@@ -103,6 +113,7 @@ pub fn estimate(plan: &PhysicalPlan, rows: &impl Fn(&str) -> Result<u64>) -> Res
             };
             Estimate {
                 rows: output,
+                distinct: left.distinct.max(right.distinct).max(output),
                 cost: left.cost + right.cost + Cost::cpu(left.rows + right.rows * 2.0 + pairs),
             }
         }
@@ -110,33 +121,39 @@ pub fn estimate(plan: &PhysicalPlan, rows: &impl Fn(&str) -> Result<u64>) -> Res
             input, group_by, ..
         } => {
             let input = child(input)?;
+            let rows = if group_by.is_empty() {
+                1.0
+            } else {
+                input.rows * 0.1
+            };
             Estimate {
-                rows: if group_by.is_empty() {
-                    1.0
-                } else {
-                    input.rows * 0.1
-                },
+                rows,
+                distinct: rows,
                 cost: input.cost + Cost::cpu(input.rows),
             }
         }
         PhysicalPlan::Sort { input, .. } => {
             let input = child(input)?;
             Estimate {
-                rows: input.rows,
                 cost: input.cost + Cost::cpu(input.rows * input.rows.max(2.0).log2()),
+                ..input
             }
         }
         PhysicalPlan::TopN { input, fetch, .. } => {
             let input = child(input)?;
+            let rows = input.rows.min(*fetch as f64);
             Estimate {
-                rows: input.rows.min(*fetch as f64),
+                rows,
+                distinct: rows,
                 cost: input.cost + Cost::cpu(input.rows * (*fetch as f64).max(2.0).log2()),
             }
         }
         PhysicalPlan::Limit { input, fetch } => {
             let input = child(input)?;
+            let rows = input.rows.min(*fetch as f64);
             Estimate {
-                rows: input.rows.min(*fetch as f64),
+                rows,
+                distinct: rows,
                 cost: input.cost,
             }
         }

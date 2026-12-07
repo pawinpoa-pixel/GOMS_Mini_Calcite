@@ -37,12 +37,14 @@ fn reordered_three_way_join_matches_baseline_with_nulls_and_duplicates() {
         ));
     }
     let eq = |a, b| Expr::binary(BinaryOp::Eq, Expr::col(a), Expr::col(b));
+    // The filter only drops c's NULL, which matches nothing anyway. It makes c look
+    // selective, so the estimates favor joining b and c first.
+    let positive = Expr::binary(BinaryOp::Gt, Expr::col(0), Expr::lit(0_i64));
     let logical = scan("a")
         .join(scan("b"), eq(0, 1))
-        .join(scan("c"), eq(1, 2))
+        .join(scan("c").filter(positive), eq(1, 2))
         .sort(vec![SortKey::asc(0), SortKey::asc(1), SortKey::asc(2)]);
-    // Chosen estimates deliberately favor joining b and c first.
-    let rows = |name: &str| Ok(if name == "c" { 1 } else { 1000 });
+    let rows = |name: &str| Ok(if name == "c" { 100 } else { 1000 });
     let naive = optimizer::to_physical(&logical).unwrap();
     let chosen = optimizer::volcano::plan(&logical, &rows).unwrap();
     assert!(
@@ -101,11 +103,14 @@ fn non_adjacent_join_order_preserves_columns_and_rows() {
         .clone()
         .join(plans[1].clone(), eq(0, 2))
         .join(
-            plans[2].clone(),
+            // Drops only c's NULL key, which matches nothing, and makes c look selective.
+            plans[2]
+                .clone()
+                .filter(Expr::binary(BinaryOp::Gt, Expr::col(0), Expr::lit(0_i64))),
             Expr::and(Expr::and(eq(0, 4), eq(1, 5)), eq(3, 5)),
         )
         .sort(vec![SortKey::asc(0), SortKey::asc(1)]);
-    let rows = |name: &str| Ok(if name == "c" { 1 } else { 1000 });
+    let rows = |name: &str| Ok(if name == "c" { 100 } else { 1000 });
     let naive = optimizer::to_physical(&logical).unwrap();
     let chosen = optimizer::volcano::plan(&logical, &rows).unwrap();
     assert!(

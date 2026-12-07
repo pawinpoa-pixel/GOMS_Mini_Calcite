@@ -23,6 +23,7 @@ use axum::routing::{delete, get, post};
 use common::task::{ARROW_STREAM, TaskRequest, TaskResponse};
 use exec::{ExecContext, ExecError, execute, ipc};
 use thiserror::Error;
+use tokio::task::JoinSet;
 
 /// (query, stage, task, optional hash bucket)
 type TaskKey = (u64, usize, usize, Option<usize>);
@@ -74,11 +75,26 @@ impl Worker {
         if let Some(partition) = request.partition {
             ctx = ctx.with_partition(partition);
         }
-        for input in &request.inputs {
-            let mut batches = Vec::new();
-            for url in &input.urls {
-                batches.extend(ipc::decode(&self.fetch(url).await?)?.1);
-            }
+        // Fetch every input piece at the same time; they come from different workers.
+        let mut fetches = JoinSet::new();
+        for (input, piece, url) in request.inputs.iter().enumerate().flat_map(|(i, input)| {
+            input
+                .urls
+                .iter()
+                .enumerate()
+                .map(move |(p, url)| (i, p, url))
+        }) {
+            let (client, url) = (self.client.clone(), url.clone());
+            fetches.spawn(async move { ((input, piece), fetch(&client, &url).await) });
+        }
+        let mut pieces = fetches.join_all().await;
+        // Keep the order of the URLs, so that a task always sees its rows in the same order.
+        pieces.sort_by_key(|(at, _)| *at);
+        let mut inputs: Vec<Vec<_>> = vec![Vec::new(); request.inputs.len()];
+        for ((input, _), bytes) in pieces {
+            inputs[input].extend(ipc::decode(&bytes?)?.1);
+        }
+        for (input, batches) in request.inputs.iter().zip(inputs) {
             ctx = ctx.with_stage_input(input.stage, batches);
         }
         // Executing is CPU work, so it runs on a thread where blocking is allowed.
@@ -120,19 +136,19 @@ impl Worker {
         self.tasks_run.fetch_add(1, Ordering::Relaxed);
         Ok(TaskResponse { rows })
     }
+}
 
-    async fn fetch(&self, url: &str) -> Result<Bytes, WorkerError> {
-        let error = |message: String| WorkerError::Fetch {
-            url: url.to_string(),
-            message,
-        };
-        let response = self.client.get(url).send().await;
-        let response = response.map_err(|e| error(e.to_string()))?;
-        if !response.status().is_success() {
-            return Err(error(response.status().to_string()));
-        }
-        response.bytes().await.map_err(|e| error(e.to_string()))
+async fn fetch(client: &reqwest::Client, url: &str) -> Result<Bytes, WorkerError> {
+    let error = |message: String| WorkerError::Fetch {
+        url: url.to_string(),
+        message,
+    };
+    let response = client.get(url).send().await;
+    let response = response.map_err(|e| error(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(error(response.status().to_string()));
     }
+    response.bytes().await.map_err(|e| error(e.to_string()))
 }
 
 pub fn router(worker: Arc<Worker>) -> Router {

@@ -94,6 +94,20 @@ fn join_returns_every_pair_of_duplicate_keys() {
 }
 
 #[test]
+fn the_smaller_input_is_built_whichever_side_it_is_on() {
+    // regions (3 rows) JOIN sales (5 rows): the hash table is built on the left input,
+    // and the output columns are still the left input's, then the right input's.
+    let plan = join(regions_scan(), sales_scan(), (&[0], &[1]));
+    let mut found = rows(&plan);
+    found.sort_by_key(|row| format!("{:?}", row[2]));
+    let ids: Vec<ScalarValue> = found.iter().map(|row| row[2].clone()).collect();
+    assert_eq!(ids, [int(1), int(2), int(3), int(5)]);
+    let second = &found[1];
+    assert_eq!(second[..2], [text("US"), text("Bo")]);
+    assert_eq!(second[2..4], [int(2), text("US")]);
+}
+
+#[test]
 fn null_keys_never_match() {
     // ON price = price: id 3 has a NULL price and does not even match itself.
     let plan = join(sales_scan(), sales_scan(), (&[2], &[2]));
@@ -352,4 +366,56 @@ fn avg_is_rejected_in_a_split_aggregate() {
         collect(&plan, &context()),
         Err(ExecError::Plan(_))
     ));
+}
+
+#[test]
+fn large_aggregates_split_over_threads_give_the_same_answer() {
+    // 300 000 rows are aggregated in chunks on several threads and then merged.
+    let count = 300_000;
+    let mut catalog = adapters::Catalog::new();
+    catalog.register(Arc::new(numbers(count, 8192)));
+    let ctx = exec::ExecContext::new(catalog);
+    let schema = adapters::TableSource::schema(&numbers(1, 1)).clone();
+    let total = aggregate(
+        scan("numbers", schema.clone()),
+        &[],
+        vec![
+            call(AggregateFunction::Sum, Some(0), "sum"),
+            call(AggregateFunction::Count, None, "count"),
+            call(AggregateFunction::Avg, Some(0), "avg"),
+            call(AggregateFunction::Min, Some(0), "min"),
+            call(AggregateFunction::Max, Some(0), "max"),
+        ],
+        AggregateMode::Single,
+    );
+    assert_eq!(
+        rows_with(&total, &ctx),
+        [[
+            int(count * (count - 1) / 2),
+            int(count),
+            float((count - 1) as f64 / 2.0),
+            int(0),
+            int(count - 1)
+        ]]
+    );
+
+    // Every value is its own group, and groups keep the order of the input rows.
+    let grouped = aggregate(
+        scan("numbers", schema.clone()),
+        &[0],
+        vec![call(AggregateFunction::Count, None, "count")],
+        AggregateMode::Single,
+    );
+    let groups = rows_with(&grouped, &ctx);
+    let input: Vec<ScalarValue> = rows_with(&scan("numbers", schema), &ctx)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    assert_eq!(groups.len(), input.len());
+    assert!(
+        groups
+            .iter()
+            .zip(&input)
+            .all(|(g, n)| g[0] == *n && g[1] == int(1))
+    );
 }

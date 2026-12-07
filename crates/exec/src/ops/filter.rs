@@ -11,11 +11,16 @@ use crate::eval::evaluate_predicate;
 pub fn filter(input: Vec<RecordBatch>, predicate: &Expr) -> Result<Vec<RecordBatch>> {
     let mut output = Vec::with_capacity(input.len());
     for batch in input {
-        let keep = evaluate_predicate(predicate, &batch)?;
-        let kept = filter_record_batch(&batch, &keep)?;
+        let kept = filter_batch(&batch, predicate)?;
         if kept.num_rows() > 0 {
             output.push(kept);
         }
     }
     Ok(output)
+}
+
+/// The rows of one batch where `predicate` is true.
+pub fn filter_batch(batch: &RecordBatch, predicate: &Expr) -> Result<RecordBatch> {
+    let keep = evaluate_predicate(predicate, batch)?;
+    Ok(filter_record_batch(batch, &keep)?)
 }
