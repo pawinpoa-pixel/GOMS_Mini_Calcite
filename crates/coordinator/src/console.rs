@@ -2,9 +2,11 @@
 //!
 //! `POST /api/query` with `{"sql": "..."}` runs the query like `POST /query`, but answers
 //! with JSON a browser can read directly: the column names and SQL types and the rows,
-//! every value as text (`null` for NULL), or the EXPLAIN text, and how long the query took. At most
-//! [`MAX_ROWS`] rows are sent; `row_count` is the full count. A failed query answers with
-//! an error status and `{"error": "..."}`.
+//! every value as text (`null` for NULL), and the plan: its stages as trees of operators,
+//! with the tasks each stage ran, and the plan as text. `EXPLAIN` answers with the plan
+//! alone. Both say how long the query took. At most [`MAX_ROWS`] rows are sent;
+//! `row_count` is the full count. A failed query answers with an error status and
+//! `{"error": "..."}`.
 //!
 //! `GET /api/tables` lists the tables queries can read, with their row counts and columns,
 //! for the console's schema browser.
@@ -19,12 +21,13 @@ use arrow::record_batch::RecordBatch;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use axum::extract::{Json, State};
 use axum::response::{IntoResponse, Response};
+use common::PhysicalPlan;
 use serde::Serialize;
 
 use adapters::Catalog;
 
 use crate::error::{CoordinatorError, Result};
-use crate::schedule::{Coordinator, QueryResult};
+use crate::schedule::{Coordinator, ExplainedStage, Explanation, QueryResult, StageReport};
 use crate::server::{QueryRequest, error_status};
 
 /// The most rows sent to the browser for one query.
@@ -36,12 +39,150 @@ pub enum ConsoleReply {
     Rows {
         #[serde(flatten)]
         table: Table,
+        plan: PlanView,
         elapsed_ms: f64,
     },
     Explain {
-        text: String,
+        plan: PlanView,
         elapsed_ms: f64,
     },
+}
+
+/// A distributed plan, for drawing.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PlanView {
+    /// Which planner made the plan.
+    pub planner: String,
+    /// The stages in the order they run; the last is the root.
+    pub stages: Vec<StageView>,
+    /// The plan as `EXPLAIN` prints it.
+    pub text: String,
+}
+
+impl PlanView {
+    /// The plan of `explanation`, with the tasks each stage ran if it was run.
+    pub fn new(explanation: Explanation, runs: &[StageReport]) -> Self {
+        let stages = explanation
+            .stages
+            .into_iter()
+            .map(|stage| {
+                let ran = runs
+                    .iter()
+                    .find(|run| run.stage == stage.id)
+                    .map(|run| {
+                        run.tasks
+                            .iter()
+                            .map(|(worker, partition, rows)| TaskRun {
+                                worker: worker.clone(),
+                                partition: *partition,
+                                rows: *rows,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                StageView {
+                    ran,
+                    ..StageView::from(stage)
+                }
+            })
+            .collect();
+        PlanView {
+            planner: explanation.planner,
+            stages,
+            text: explanation.text,
+        }
+    }
+}
+
+/// One task of a stage that ran.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct TaskRun {
+    /// The worker's URL.
+    pub worker: String,
+    /// The partition of the stage's table that the task read, if it read one.
+    pub partition: Option<usize>,
+    /// How many rows the task produced.
+    pub rows: usize,
+}
+
+/// One stage of an explained plan, for drawing.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct StageView {
+    pub id: usize,
+    pub tasks: String,
+    /// The distribution the stage's output is exchanged with, such as `hash[$0]`; `None`
+    /// for the root stage, whose output is the query result.
+    pub output: Option<String>,
+    pub plan: PlanNode,
+    /// The tasks the stage ran; empty for `EXPLAIN`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ran: Vec<TaskRun>,
+}
+
+/// An operator in a stage's plan.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PlanNode {
+    /// The operator, such as `HashJoin`.
+    pub name: String,
+    /// Its arguments as EXPLAIN prints them, one per item, such as `keys=[$0 = $9]`.
+    pub details: Vec<String>,
+    /// For a `StageInput`, the stage it reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<usize>,
+    pub children: Vec<PlanNode>,
+}
+
+impl From<ExplainedStage> for StageView {
+    fn from(stage: ExplainedStage) -> Self {
+        StageView {
+            id: stage.id,
+            tasks: stage.tasks,
+            output: stage.output.map(|d| d.to_string()),
+            plan: plan_node(&stage.plan),
+            ran: Vec::new(),
+        }
+    }
+}
+
+/// A plan as a tree of nodes, each split from its EXPLAIN line `Name(arg, arg)`.
+pub fn plan_node(plan: &PhysicalPlan) -> PlanNode {
+    let line = plan.describe();
+    let (name, args) = match line.split_once('(') {
+        Some((name, rest)) => (name, rest.strip_suffix(')').unwrap_or(rest)),
+        None => (line.as_str(), ""),
+    };
+    PlanNode {
+        name: name.to_string(),
+        details: split_arguments(args),
+        stage: match plan {
+            PhysicalPlan::StageInput { stage, .. } => Some(*stage),
+            _ => None,
+        },
+        children: plan.inputs().into_iter().map(plan_node).collect(),
+    }
+}
+
+/// Splits `a=[x, y], b=[f(z)]` at the commas outside brackets: `a=[x, y]` and `b=[f(z)]`.
+fn split_arguments(args: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in args.char_indices() {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                items.push(args[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = args[start..].trim();
+    if !last.is_empty() {
+        items.push(last.to_string());
+    }
+    items
 }
 
 /// The body of a failed query's answer.
@@ -112,11 +253,15 @@ pub async fn query(
     let result = coordinator.query(&request.sql).await;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let reply = result.and_then(|result| match result {
-        QueryResult::Rows(output) => Ok(ConsoleReply::Rows {
+        QueryResult::Rows(output, explanation) => Ok(ConsoleReply::Rows {
             table: table(&output.ipc)?,
+            plan: PlanView::new(explanation, &output.stages),
             elapsed_ms,
         }),
-        QueryResult::Explain(text) => Ok(ConsoleReply::Explain { text, elapsed_ms }),
+        QueryResult::Explain(explanation) => Ok(ConsoleReply::Explain {
+            plan: PlanView::new(explanation, &[]),
+            elapsed_ms,
+        }),
     });
     match reply {
         Ok(reply) => Json(reply).into_response(),
@@ -281,14 +426,108 @@ mod tests {
     }
 
     #[test]
+    fn arguments_split_at_commas_outside_brackets() {
+        assert_eq!(
+            split_arguments("keys=[$0 = $9, $1 = $10], filter=[f($2, $3)]"),
+            ["keys=[$0 = $9, $1 = $10]", "filter=[f($2, $3)]"]
+        );
+        assert!(split_arguments("").is_empty());
+    }
+
+    #[test]
+    fn plans_become_trees_that_point_at_their_stages() {
+        let input = common::Schema::new(vec![common::Field::new("k", common::DataType::Int64)]);
+        let plan = PhysicalPlan::Limit {
+            input: Box::new(PhysicalPlan::StageInput {
+                stage: 2,
+                schema: input,
+            }),
+            fetch: 10,
+        };
+        let stage = StageView::from(ExplainedStage {
+            id: 3,
+            tasks: "1 task".into(),
+            output: None,
+            plan,
+        });
+        assert_eq!(
+            serde_json::to_value(&stage).unwrap(),
+            json!({
+                "id": 3,
+                "tasks": "1 task",
+                "output": null,
+                "plan": {
+                    "name": "Limit",
+                    "details": ["fetch=[10]"],
+                    "children": [
+                        { "name": "StageInput", "details": ["stage=[2]"], "stage": 2, "children": [] }
+                    ]
+                }
+            })
+        );
+    }
+
+    fn stage(id: usize) -> ExplainedStage {
+        ExplainedStage {
+            id,
+            tasks: "1 task".into(),
+            output: None,
+            plan: PhysicalPlan::StageInput {
+                stage: 0,
+                schema: common::Schema::new(vec![]),
+            },
+        }
+    }
+
+    #[test]
+    fn a_run_plan_lists_each_stages_tasks() {
+        let explanation = Explanation {
+            planner: "Planner: Volcano".into(),
+            stages: vec![stage(0), stage(1)],
+            text: String::new(),
+        };
+        let runs = [
+            StageReport {
+                stage: 0,
+                tasks: vec![
+                    ("http://w1".into(), Some(0), 5),
+                    ("http://w2".into(), Some(1), 7),
+                ],
+            },
+            StageReport {
+                stage: 1,
+                tasks: vec![("http://w1".into(), None, 12)],
+            },
+        ];
+        let plan = PlanView::new(explanation, &runs);
+        assert_eq!(
+            serde_json::to_value(&plan.stages[0].ran).unwrap(),
+            json!([
+                { "worker": "http://w1", "partition": 0, "rows": 5 },
+                { "worker": "http://w2", "partition": 1, "rows": 7 }
+            ])
+        );
+        assert_eq!(plan.stages[1].ran[0].rows, 12);
+    }
+
+    #[test]
     fn replies_are_tagged_by_kind() {
-        let reply = ConsoleReply::Explain {
+        let explanation = Explanation {
+            planner: "Planner: Volcano".into(),
+            stages: vec![],
             text: "plan".into(),
+        };
+        let reply = ConsoleReply::Explain {
+            plan: PlanView::new(explanation, &[]),
             elapsed_ms: 1.0,
         };
         assert_eq!(
             serde_json::to_value(&reply).unwrap(),
-            json!({ "kind": "explain", "text": "plan", "elapsed_ms": 1.0 })
+            json!({
+                "kind": "explain",
+                "plan": { "planner": "Planner: Volcano", "stages": [], "text": "plan" },
+                "elapsed_ms": 1.0
+            })
         );
     }
 }

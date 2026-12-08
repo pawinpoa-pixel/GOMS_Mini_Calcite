@@ -85,7 +85,7 @@ impl Cluster {
 
     async fn run(&self, sql: &str) -> Result<(RecordBatch, QueryOutput), CoordinatorError> {
         match self.coordinator.query(sql).await? {
-            QueryResult::Rows(output) => {
+            QueryResult::Rows(output, _) => {
                 let (schema, batches) = ipc::decode(&output.ipc).unwrap();
                 Ok((concat_batches(&schema, &batches).unwrap(), output))
             }
@@ -418,6 +418,7 @@ async fn avg_runs_as_partial_sum_and_count() {
     else {
         panic!("expected EXPLAIN text");
     };
+    let explain = explain.text;
     assert!(explain.contains("mode=[partial]"), "{explain}");
     assert!(
         explain.contains("mode=[partial], group=[$0], mean$sum=[SUM($1)], mean$count=[COUNT($1)]"),
@@ -513,8 +514,8 @@ async fn planner_chosen_exchanges_match_duckdb_on_three_workers() {
             .await
             .unwrap()
         {
-            QueryResult::Explain(text) => text,
-            QueryResult::Rows(_) => panic!("expected EXPLAIN text"),
+            QueryResult::Explain(explain) => explain.text,
+            QueryResult::Rows(..) => panic!("expected EXPLAIN text"),
         };
         eprintln!("{name}\n{explain}");
         assert!(

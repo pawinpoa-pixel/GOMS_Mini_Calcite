@@ -11,6 +11,18 @@
     --surface-alt: #f9fafb;
     --ok: #15803d;
     --error: #b91c1c;
+    --line: #b8bec8;
+    --op-scan: #16a34a;
+    --op-join: #9333ea;
+    --op-aggregate: #ea580c;
+    --op-order: #0891b2;
+    --op-other: #64748b;
+    --worker-0: #2563eb;
+    --worker-1: #db2777;
+    --worker-2: #0d9488;
+    --worker-3: #ca8a04;
+    --worker-4: #7c3aed;
+    --worker-5: #dc2626;
     --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     color-scheme: light dark;
@@ -29,6 +41,18 @@
         --surface-alt: #13171c;
         --ok: #4ade80;
         --error: #f87171;
+        --line: #4a525e;
+        --op-scan: #4ade80;
+        --op-join: #c084fc;
+        --op-aggregate: #fb923c;
+        --op-order: #22d3ee;
+        --op-other: #94a3b8;
+        --worker-0: #6b9cff;
+        --worker-1: #f472b6;
+        --worker-2: #2dd4bf;
+        --worker-3: #facc15;
+        --worker-4: #a78bfa;
+        --worker-5: #f87171;
     }
 }
 
@@ -429,6 +453,11 @@ body {
     transition: opacity 0.15s;
 }
 
+/* A plan is drawn tall, so it gets more room than a table. */
+.results-body:has(.plan-view) {
+    max-height: 75vh;
+}
+
 /* The old result fades while a new query runs. */
 .results-body.is-stale {
     opacity: 0.45;
@@ -518,6 +547,254 @@ body {
     font-family: var(--mono);
     font-size: 13px;
     line-height: 1.55;
+}
+
+/* Tree / Text buttons for a plan, at the right of the results header. */
+.view-switch {
+    display: flex;
+    margin-left: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+}
+
+.view-switch[hidden] {
+    display: none;
+}
+
+.view-switch button {
+    padding: 3px 12px;
+    border: 0;
+    background: var(--surface);
+    color: var(--muted);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.view-switch button + button {
+    border-left: 1px solid var(--border);
+}
+
+.view-switch button[aria-pressed="true"] {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+}
+
+/* The plan: one dashed box per stage, holding its operators as cards joined by lines. */
+.plan-caption {
+    margin: 0;
+    padding: 12px 16px 0;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.plan-canvas {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    width: max-content;
+    min-width: 100%;
+    padding: 16px;
+}
+
+.plan-stage {
+    padding: 10px 14px 16px;
+    border: 1px dashed var(--line);
+    border-radius: 12px;
+    background: var(--surface-alt);
+    scroll-margin: 16px;
+}
+
+/* A stage flashes when an Exchange that reads it is clicked. */
+.plan-stage.is-target {
+    animation: stage-flash 1.4s ease-out;
+}
+
+@keyframes stage-flash {
+    from {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 4px var(--accent-soft);
+    }
+}
+
+.plan-stage-head {
+    display: flex;
+    gap: 24px;
+    justify-content: space-between;
+    margin-bottom: 12px;
+    color: var(--muted);
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+/* Where a stage's tasks ran: one chip per task. */
+.plan-stage-tasks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 640px;
+    margin: -4px 0 14px;
+}
+
+.task-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.task-chip::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--worker-color);
+}
+
+.task-worker {
+    color: var(--text);
+    font-family: var(--mono);
+}
+
+.plan-stage-label strong {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.plan-root,
+.plan-children {
+    display: flex;
+    justify-content: center;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.plan-root > li,
+.plan-children > li {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+}
+
+/* Lines from a card down to its inputs: a stem under the parent, a bar across the inputs,
+   and a drop to each input. */
+.plan-children {
+    position: relative;
+    padding-top: 16px;
+}
+
+.plan-children::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 50%;
+    height: 16px;
+    border-left: 1px solid var(--line);
+}
+
+.plan-children > li {
+    position: relative;
+    padding: 16px 8px 0;
+}
+
+.plan-children > li::before,
+.plan-children > li::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    width: 50%;
+    height: 16px;
+    border-top: 1px solid var(--line);
+}
+
+.plan-children > li::before {
+    right: 50%;
+}
+
+.plan-children > li::after {
+    left: 50%;
+    border-left: 1px solid var(--line);
+}
+
+.plan-children > li:only-child {
+    padding-top: 0;
+}
+
+.plan-children > li:only-child::before,
+.plan-children > li:only-child::after {
+    display: none;
+}
+
+.plan-children > li:first-child::before,
+.plan-children > li:last-child::after {
+    border: 0;
+}
+
+.plan-children > li:last-child::before {
+    border-right: 1px solid var(--line);
+    border-top-right-radius: 6px;
+}
+
+.plan-children > li:first-child::after {
+    border-top-left-radius: 6px;
+}
+
+.plan-node {
+    display: flex;
+    flex-direction: column;
+    max-width: 250px;
+    padding: 6px 10px 7px;
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--op-color);
+    border-radius: 7px;
+    background: var(--surface);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.06);
+}
+
+.plan-node-name {
+    color: var(--op-color);
+    font-size: 13px;
+    font-weight: 650;
+}
+
+.plan-node-detail {
+    overflow: hidden;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.kind-scan { --op-color: var(--op-scan); }
+.kind-join { --op-color: var(--op-join); }
+.kind-aggregate { --op-color: var(--op-aggregate); }
+.kind-order { --op-color: var(--op-order); }
+.kind-other { --op-color: var(--op-other); }
+
+/* An Exchange is where rows cross between stages, so it stands out in the accent color. */
+.kind-exchange {
+    --op-color: var(--accent);
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.kind-exchange:hover {
+    filter: brightness(1.05);
+    box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 /* Below tablet width the tables list moves under the console and stops following the scroll. */

@@ -59,11 +59,35 @@ pub enum PlanSource {
     Fallback(String),
 }
 
-/// What a query returns: the rows as an Arrow IPC stream, or EXPLAIN text.
+/// What a query returns: the rows as an Arrow IPC stream and the plan that made them, or
+/// for `EXPLAIN` only the plan.
 #[derive(Debug)]
 pub enum QueryResult {
-    Rows(QueryOutput),
-    Explain(String),
+    Rows(QueryOutput, Explanation),
+    Explain(Explanation),
+}
+
+/// The answer to `EXPLAIN`: the distributed plan, and the stages it is cut into.
+#[derive(Debug)]
+pub struct Explanation {
+    /// Which planner made the plan, and why, if it was the fallback.
+    pub planner: String,
+    /// The stages in the order they run; the last is the root.
+    pub stages: Vec<ExplainedStage>,
+    /// All of the above as text, as `EXPLAIN` prints it.
+    pub text: String,
+}
+
+/// One stage of an explained plan.
+#[derive(Debug)]
+pub struct ExplainedStage {
+    pub id: usize,
+    /// How many tasks run the stage, and why, such as "3 tasks, one per partition of t".
+    pub tasks: String,
+    /// How the stage's rows reach the stage that reads them; `None` for the root.
+    pub output: Option<Distribution>,
+    /// The stage's plan; `StageInput` leaves read earlier stages.
+    pub plan: PhysicalPlan,
 }
 
 #[derive(Debug)]
@@ -138,9 +162,12 @@ impl Coordinator {
         if let PlanSource::Fallback(reason) = &source {
             eprintln!("Volcano plan not used ({reason}); running the hand-written plan instead");
         }
+        let explanation = self.explain(&plan, &source)?;
         match statement {
-            PlannedStatement::Explain(_) => Ok(QueryResult::Explain(self.explain(&plan, &source)?)),
-            PlannedStatement::Query(_) => Ok(QueryResult::Rows(self.run(&plan).await?)),
+            PlannedStatement::Explain(_) => Ok(QueryResult::Explain(explanation)),
+            PlannedStatement::Query(_) => {
+                Ok(QueryResult::Rows(self.run(&plan).await?, explanation))
+            }
         }
     }
 
@@ -170,7 +197,7 @@ impl Coordinator {
         }
     }
 
-    fn explain(&self, plan: &PhysicalPlan, source: &PlanSource) -> Result<String> {
+    fn explain(&self, plan: &PhysicalPlan, source: &PlanSource) -> Result<Explanation> {
         let planner = match source {
             PlanSource::Volcano => "Volcano (Exchanges placed by cost)".to_string(),
             PlanSource::Fallback(reason) => {
@@ -179,7 +206,10 @@ impl Coordinator {
         };
         let mut text = format!("Planner: {planner}\n\nDistributed physical plan:\n{plan}");
         let count = |n: usize| format!("{n} task{}", if n == 1 { "" } else { "s" });
-        for stage in fragment(plan)? {
+        let mut stages = Vec::new();
+        let fragments = fragment(plan)?;
+        let root = fragments.len() - 1;
+        for stage in fragments {
             let tasks = match &stage.parallelism {
                 Parallelism::Single => count(1),
                 Parallelism::PerPartition { table } => {
@@ -194,8 +224,18 @@ impl Coordinator {
             for line in stage.plan.explain().lines() {
                 text.push_str(&format!("  {line}\n"));
             }
+            stages.push(ExplainedStage {
+                id: stage.id,
+                tasks,
+                output: (stage.id != root).then_some(stage.output),
+                plan: stage.plan,
+            });
         }
-        Ok(text)
+        Ok(Explanation {
+            planner: format!("Planner: {planner}"),
+            stages,
+            text,
+        })
     }
 
     /// Runs a physical plan on the workers and returns the output of its last stage.
@@ -554,11 +594,21 @@ mod tests {
         let sql = "SELECT k, sum(v) AS s FROM t GROUP BY k";
         let (_, source) = cluster.choose_plan(&logical(&cluster, sql)).unwrap();
         assert_eq!(source, PlanSource::Volcano);
-        let QueryResult::Explain(text) = cluster.query(&format!("EXPLAIN {sql}")).await.unwrap()
+        let QueryResult::Explain(explain) = cluster.query(&format!("EXPLAIN {sql}")).await.unwrap()
         else {
             panic!("expected EXPLAIN text");
         };
-        assert!(text.starts_with("Planner: Volcano"), "{text}");
+        assert!(
+            explain.text.starts_with("Planner: Volcano"),
+            "{}",
+            explain.text
+        );
+        assert!(explain.planner.starts_with("Planner: Volcano"));
+        // Partial sums per partition, then the final sums on one worker.
+        let tasks: Vec<&str> = explain.stages.iter().map(|s| s.tasks.as_str()).collect();
+        assert_eq!(tasks.last(), Some(&"1 task"));
+        assert_eq!(explain.stages.last().unwrap().output, None);
+        assert!(explain.stages[0].output.is_some());
     }
 
     #[test]

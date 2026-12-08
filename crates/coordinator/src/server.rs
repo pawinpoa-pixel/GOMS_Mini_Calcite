@@ -69,7 +69,7 @@ async fn query(
     Json(request): Json<QueryRequest>,
 ) -> Response {
     match coordinator.query(&request.sql).await {
-        Ok(QueryResult::Rows(output)) => {
+        Ok(QueryResult::Rows(output, _)) => {
             let stages: Vec<String> = output.stages.iter().map(|s| s.to_string()).collect();
             let headers = [
                 (header::CONTENT_TYPE, ARROW_STREAM.to_string()),
@@ -80,7 +80,7 @@ async fn query(
             ];
             (headers, output.ipc).into_response()
         }
-        Ok(QueryResult::Explain(text)) => text.into_response(),
+        Ok(QueryResult::Explain(explain)) => explain.text.into_response(),
         Err(e) => (error_status(&e), e.to_string()).into_response(),
     }
 }
@@ -140,10 +140,18 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reply["kind"], "explain");
         assert!(
-            reply["text"].as_str().unwrap().starts_with("Planner:"),
+            reply["plan"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Planner:"),
             "{reply}"
         );
         assert!(reply["elapsed_ms"].is_f64());
+        // Without workers the plan is the fallback: one stage that scans `t`.
+        let stages = reply["plan"]["stages"].as_array().unwrap();
+        assert_eq!(stages.len(), 1, "{reply}");
+        assert_eq!(stages[0]["output"], Value::Null);
+        assert_eq!(stages[0]["plan"]["name"], "Scan", "{reply}");
 
         let (status, reply) = ask("SELECT nope FROM t").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);

@@ -7,6 +7,7 @@ const runLabel = document.getElementById("run-label");
 const statusLine = document.getElementById("status");
 const results = document.getElementById("results");
 const resultsNote = document.getElementById("results-note");
+const resultViews = document.getElementById("result-views");
 const schemaList = document.getElementById("schema-list");
 const schemaNote = document.getElementById("schema-note");
 const schemaFilter = document.getElementById("schema-filter");
@@ -43,6 +44,9 @@ function element(tag, className, text) {
 }
 
 function showMessage(text, className = "results-message") {
+    shown = null;
+    resultViews.hidden = true;
+    resultsNote.textContent = "";
     results.replaceChildren(element("p", className, text));
 }
 
@@ -88,10 +92,181 @@ function showTable(reply) {
             : `${plural(reply.row_count, "row")} · ${plural(reply.columns.length, "column")}`;
 }
 
-function showPlan(text) {
-    results.replaceChildren(element("pre", "plan-text", text));
-    resultsNote.textContent = "Distributed plan";
+// Operators get a color by what they do.
+function operatorKind(name) {
+    if (name === "Scan") return "scan";
+    if (name === "HashJoin") return "join";
+    if (name === "HashAggregate") return "aggregate";
+    if (["Sort", "TopN", "Limit"].includes(name)) return "order";
+    return "other";
 }
+
+function planNodeCard(name, details, kind, tag = "div") {
+    const card = element(tag, `plan-node kind-${kind}`);
+    card.append(element("span", "plan-node-name", name));
+    for (const detail of details) {
+        const line = element("span", "plan-node-detail", detail);
+        line.title = detail;
+        card.append(line);
+    }
+    return card;
+}
+
+function childList(...items) {
+    const list = element("ul", "plan-children");
+    list.append(...items);
+    return list;
+}
+
+// Scrolls a stage into view and flashes it.
+function jumpToStage(id) {
+    const box = document.getElementById(`plan-stage-${id}`);
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    box.classList.remove("is-target");
+    void box.offsetWidth; // Restart the flash if it is still running.
+    box.classList.add("is-target");
+}
+
+// One operator and everything below it. A StageInput is drawn as the Exchange that brings
+// in an earlier stage's rows; clicking it jumps to that stage.
+function planItem(node, stages) {
+    const item = element("li");
+    if (node.stage !== undefined) {
+        const source = stages.get(node.stage);
+        const card = planNodeCard("Exchange", [source.output, `from Stage ${source.id}`], "exchange", "button");
+        card.type = "button";
+        card.title = `Show Stage ${source.id}`;
+        card.addEventListener("click", () => jumpToStage(source.id));
+        item.append(card);
+        return item;
+    }
+    item.append(planNodeCard(node.name, node.details, operatorKind(node.name)));
+    if (node.children.length > 0) {
+        item.append(childList(...node.children.map((child) => planItem(child, stages))));
+    }
+    return item;
+}
+
+// The stage that reads each stage's output.
+function stageReaders(stages) {
+    const readers = new Map();
+    const visit = (node, reader) => {
+        if (node.stage !== undefined) {
+            readers.set(node.stage, reader);
+        }
+        node.children.forEach((child) => visit(child, reader));
+    };
+    stages.forEach((stage) => visit(stage.plan, stage.id));
+    return readers;
+}
+
+// "http://127.0.0.1:7001" → "127.0.0.1:7001".
+function workerName(url) {
+    return url.replace(/^https?:\/\//, "");
+}
+
+// A chip for one task that ran: a dot in its worker's color, the worker, and its rows.
+function taskChip(task, workerIndex) {
+    const chip = element("span", "task-chip");
+    chip.style.setProperty("--worker-color", `var(--worker-${workerIndex % 6})`);
+    const where = task.partition === null ? "" : ` · partition ${task.partition}`;
+    chip.title = `${workerName(task.worker)}${where}: ${plural(task.rows, "row")}`;
+    chip.append(element("span", "task-worker", workerName(task.worker)), plural(task.rows, "row"));
+    return chip;
+}
+
+function stageBox(stage, stages, readers, workers) {
+    const box = element("section", "plan-stage");
+    box.id = `plan-stage-${stage.id}`;
+    const head = element("div", "plan-stage-head");
+    const label = element("span", "plan-stage-label");
+    label.append(element("strong", "", `Stage ${stage.id}`), ` · ${stage.tasks}`);
+    const ran = stage.ran ?? [];
+    const rows = ran.length > 0 ? plural(ran.reduce((sum, task) => sum + task.rows, 0), "row") : "rows";
+    const output = readers.has(stage.id)
+        ? `sends ${rows} to Stage ${readers.get(stage.id)} · ${stage.output}`
+        : ran.length > 0 ? `returns ${rows}` : "returns the query result";
+    head.append(label, element("span", "plan-stage-output", output));
+    box.append(head);
+    if (ran.length > 0) {
+        const chips = element("div", "plan-stage-tasks");
+        chips.append(...ran.map((task) => taskChip(task, workers.indexOf(task.worker))));
+        box.append(chips);
+    }
+    const tree = element("ul", "plan-root");
+    tree.append(planItem(stage.plan, stages));
+    box.append(tree);
+    return box;
+}
+
+// The stages from the root down to the first one that runs, so rows flow up the page.
+function planTree(plan) {
+    const stages = new Map(plan.stages.map((stage) => [stage.id, stage]));
+    const readers = stageReaders(plan.stages);
+    const workers = [...new Set(plan.stages.flatMap((stage) => (stage.ran ?? []).map((task) => task.worker)))].sort();
+    let caption = `${plan.planner}. Each box is a stage that runs as one or more tasks on the workers. ` +
+        "Rows flow up from the scans; an Exchange brings in an earlier stage's rows.";
+    if (workers.length > 0) {
+        caption += " The chips show which worker ran each task and how many rows it produced.";
+    }
+    const view = element("div", "plan-view");
+    view.append(element("p", "plan-caption", caption));
+    const canvas = element("div", "plan-canvas");
+    for (const stage of [...plan.stages].reverse()) {
+        canvas.append(stageBox(stage, stages, readers, workers));
+    }
+    view.append(canvas);
+    return view;
+}
+
+// A successful answer can be shown in several views. The one picked last for each kind of
+// answer is kept for the next answer of that kind.
+const VIEWS = { rows: ["rows", "plan", "text"], explain: ["plan", "text"] };
+const VIEW_LABELS = { rows: "Rows", plan: "Plan", text: "Text" };
+const chosenView = { rows: "rows", explain: "plan" };
+let shown = null;
+
+function renderView() {
+    const view = chosenView[shown.kind];
+    for (const button of resultViews.children) {
+        button.setAttribute("aria-pressed", String(button.dataset.view === view));
+    }
+    const stages = plural(shown.plan.stages.length, "stage");
+    if (view === "rows") {
+        showTable(shown);
+    } else if (view === "plan") {
+        results.replaceChildren(planTree(shown.plan));
+        if (shown.kind === "rows") {
+            const tasks = shown.plan.stages.reduce((sum, stage) => sum + (stage.ran ?? []).length, 0);
+            resultsNote.textContent = `Executed plan · ${stages} · ${plural(tasks, "task")}`;
+        } else {
+            resultsNote.textContent = `Distributed plan · ${stages}`;
+        }
+    } else {
+        results.replaceChildren(element("pre", "plan-text", shown.plan.text));
+        resultsNote.textContent = `Plan as text · ${stages}`;
+    }
+}
+
+function showReply(reply) {
+    shown = reply;
+    resultViews.replaceChildren(...VIEWS[reply.kind].map((view) => {
+        const button = element("button", "", VIEW_LABELS[view]);
+        button.type = "button";
+        button.dataset.view = view;
+        return button;
+    }));
+    resultViews.hidden = false;
+    renderView();
+}
+
+resultViews.addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (button && shown) {
+        chosenView[shown.kind] = button.dataset.view;
+        renderView();
+    }
+});
 
 async function runQuery() {
     const sql = editor.value.trim();
@@ -115,18 +290,15 @@ async function runQuery() {
         if (!response.ok || reply.error) {
             showStatus("error", "Query failed");
             showMessage(reply.error, "results-error");
-            resultsNote.textContent = "";
-        } else if (reply.kind === "rows") {
-            showStatus("ok", `${plural(reply.row_count, "row")} in ${milliseconds(reply.elapsed_ms)}`);
-            showTable(reply);
         } else {
-            showStatus("ok", `Plan explained in ${milliseconds(reply.elapsed_ms)}`);
-            showPlan(reply.text);
+            showStatus("ok", reply.kind === "rows"
+                ? `${plural(reply.row_count, "row")} in ${milliseconds(reply.elapsed_ms)}`
+                : `Plan explained in ${milliseconds(reply.elapsed_ms)}`);
+            showReply(reply);
         }
     } catch (error) {
         showStatus("error", "Query failed");
         showMessage(`Cannot reach the coordinator: ${error.message}`, "results-error");
-        resultsNote.textContent = "";
     } finally {
         results.classList.remove("is-stale");
         runButton.disabled = false;
