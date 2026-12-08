@@ -1,8 +1,8 @@
 //! The JSON API behind the web console.
 //!
 //! `POST /api/query` with `{"sql": "..."}` runs the query like `POST /query`, but answers
-//! with JSON a browser can read directly: the column names and the rows, every value as
-//! text (`null` for NULL), or the EXPLAIN text, and how long the query took. At most
+//! with JSON a browser can read directly: the column names and SQL types and the rows,
+//! every value as text (`null` for NULL), or the EXPLAIN text, and how long the query took. At most
 //! [`MAX_ROWS`] rows are sent; `row_count` is the full count. A failed query answers with
 //! an error status and `{"error": "..."}`.
 
@@ -49,6 +49,8 @@ pub struct ErrorReply {
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Table {
     pub columns: Vec<String>,
+    /// Each column's SQL type, such as `BIGINT` or `VARCHAR`.
+    pub types: Vec<String>,
     /// The first [`MAX_ROWS`] rows; `None` is NULL.
     pub rows: Vec<Vec<Option<String>>>,
     /// How many rows the query returned, including those not sent.
@@ -84,11 +86,15 @@ pub async fn query(
 pub fn table(ipc: &[u8]) -> Result<Table> {
     let unreadable = |e: arrow::error::ArrowError| CoordinatorError::Result(e.to_string());
     let reader = StreamReader::try_new(Cursor::new(ipc), None).map_err(unreadable)?;
-    let columns = reader
-        .schema()
+    let schema = reader.schema();
+    let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
+    let types = schema
         .fields()
         .iter()
-        .map(|field| field.name().clone())
+        .map(|f| match common::DataType::from_arrow(f.data_type()) {
+            Ok(data_type) => data_type.to_string(),
+            Err(_) => f.data_type().to_string(),
+        })
         .collect();
     let mut rows = Vec::new();
     let mut row_count = 0;
@@ -103,6 +109,7 @@ pub fn table(ipc: &[u8]) -> Result<Table> {
     }
     Ok(Table {
         columns,
+        types,
         rows,
         row_count,
     })
@@ -170,6 +177,7 @@ mod tests {
         )]))
         .unwrap();
         assert_eq!(table.columns, ["id", "name", "price"]);
+        assert_eq!(table.types, ["BIGINT", "VARCHAR", "DOUBLE"]);
         let text = |s: &str| Some(s.to_string());
         assert_eq!(
             table.rows,
