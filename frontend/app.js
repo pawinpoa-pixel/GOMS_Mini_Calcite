@@ -11,6 +11,8 @@ const resultViews = document.getElementById("result-views");
 const schemaList = document.getElementById("schema-list");
 const schemaNote = document.getElementById("schema-note");
 const schemaFilter = document.getElementById("schema-filter");
+const workerList = document.getElementById("worker-list");
+const clusterNote = document.getElementById("cluster-note");
 const examplesButton = document.getElementById("examples-button");
 const examplesMenu = document.getElementById("examples-menu");
 
@@ -26,6 +28,7 @@ const VIEWS = { rows: ["rows", "optimizer", "stages", "text"], explain: ["optimi
 const VIEW_LABELS = { rows: "Rows", optimizer: "Optimizer", stages: "Stages", text: "Text" };
 const chosenView = { rows: "rows", explain: "stages" };
 let shown = null; // The answer on screen, or null for a message.
+let workerOrder = []; // Worker URLs in the coordinator's order; each keeps one color.
 
 function plural(n, word) {
     return `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
@@ -231,10 +234,12 @@ function stageBox(stage, stages, readers, workers) {
 function planTree(plan) {
     const stages = new Map(plan.stages.map((stage) => [stage.id, stage]));
     const readers = stageReaders(plan.stages);
-    const workers = [...new Set(plan.stages.flatMap((stage) => (stage.ran ?? []).map((task) => task.worker)))].sort();
+    const ran = new Set(plan.stages.flatMap((stage) => (stage.ran ?? []).map((task) => task.worker)));
+    // Colors follow the Cluster card's order, so a worker looks the same in both.
+    const workers = [...workerOrder, ...[...ran].filter((url) => !workerOrder.includes(url)).sort()];
     let caption = `${plan.planner}. Each box is a stage that runs as one or more tasks on the workers. ` +
         "Rows flow up from the scans; an Exchange brings in an earlier stage's rows.";
-    if (workers.length > 0) {
+    if (ran.size > 0) {
         caption += " The chips show which worker ran each task and how many rows it produced.";
     }
     const view = element("div", "plan-view");
@@ -403,6 +408,7 @@ async function runQuery() {
         results.classList.remove("is-stale");
         runButton.disabled = false;
         runLabel.textContent = "Run";
+        refreshCluster();
     }
 }
 
@@ -494,15 +500,76 @@ async function loadTables() {
         const tables = await response.json();
         schemaNote.textContent = String(tables.length);
         if (tables.length === 0) {
-            schemaList.replaceChildren(element("li", "schema-message", "The catalog has no tables."));
+            schemaList.replaceChildren(element("li", "side-message", "The catalog has no tables."));
             return;
         }
         schemaList.replaceChildren(...tables.map(tableEntry));
         filterTables(); // In case a filter was typed while the tables loaded.
     } catch (error) {
-        schemaList.replaceChildren(element("li", "schema-message is-error", `Cannot load the tables: ${error.message}`));
+        schemaList.replaceChildren(element("li", "side-message is-error", `Cannot load the tables: ${error.message}`));
     }
 }
+
+// The Cluster card: every worker's health, checked every few seconds while the page is in
+// view, and after each query (which may have found a worker dead).
+function workerRow(worker, index) {
+    const row = element("li", "worker-row");
+    const dot = element("span", "worker-dot");
+    dot.style.setProperty("--worker-color", `var(--worker-${index % 6})`);
+    let state;
+    if (!worker.up) {
+        row.classList.add("is-down");
+        state = "down";
+        row.title = "Did not answer the check.";
+    } else if (worker.skipped) {
+        row.classList.add("is-skipped");
+        state = "recovering";
+        row.title = "Failed during a query a few seconds ago, so new queries leave it out for now.";
+    } else {
+        state = `up · ${milliseconds(worker.latency_ms)}`;
+    }
+    const tasks = worker.tasks_run === null ? "no answer" : `${plural(worker.tasks_run, "task")} run`;
+    row.append(
+        dot,
+        element("span", "worker-name", workerName(worker.url)),
+        element("span", "worker-state", state),
+        element("span", "worker-tasks", tasks),
+    );
+    return row;
+}
+
+let checkingCluster = false;
+
+async function refreshCluster() {
+    if (checkingCluster) {
+        return;
+    }
+    checkingCluster = true;
+    try {
+        const response = await fetch("/api/cluster");
+        if (!response.ok) {
+            throw new Error(`the server answered ${response.status}`);
+        }
+        const workers = await response.json();
+        workerOrder = workers.map((worker) => worker.url);
+        const up = workers.filter((worker) => worker.up && !worker.skipped).length;
+        clusterNote.textContent = workers.length === 0 ? "" : `${up} of ${plural(workers.length, "worker")} up`;
+        workerList.replaceChildren(...(workers.length === 0
+            ? [element("li", "side-message", "The coordinator has no workers.")]
+            : workers.map(workerRow)));
+    } catch (error) {
+        clusterNote.textContent = "";
+        workerList.replaceChildren(element("li", "side-message is-error", `Cannot reach the coordinator: ${error.message}`));
+    } finally {
+        checkingCluster = false;
+    }
+}
+
+setInterval(() => {
+    if (!document.hidden) {
+        refreshCluster();
+    }
+}, 5000);
 
 // The Examples menu: the TPC-H test queries. Picking one puts it in the editor and runs it.
 function setExamplesOpen(open) {
@@ -587,3 +654,4 @@ editor.addEventListener("keydown", (event) => {
 
 loadTables();
 loadExamples();
+refreshCluster();

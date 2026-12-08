@@ -15,7 +15,8 @@
 //!
 //! `GET /api/tables` lists the tables queries can read, with their row counts and columns,
 //! for the console's schema browser. `GET /api/examples` lists the TPC-H test queries in
-//! `queries/`, for its Examples menu.
+//! `queries/`, for its Examples menu. `GET /api/cluster` checks every worker, for its
+//! Cluster card.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -35,7 +36,9 @@ use optimizer::hep::Firing;
 use serde::Serialize;
 
 use crate::error::{CoordinatorError, Result};
-use crate::schedule::{Coordinator, ExplainedStage, Explanation, QueryResult, StageReport};
+use crate::schedule::{
+    Coordinator, ExplainedStage, Explanation, QueryResult, StageReport, WorkerStatus,
+};
 use crate::server::{QueryRequest, error_status};
 
 /// The most rows sent to the browser for one query.
@@ -409,6 +412,13 @@ fn table_list(catalog: &Catalog) -> Vec<TableInfo> {
                 .collect(),
         })
         .collect()
+}
+
+// ---- GET /api/cluster -----------------------------------------------------------------------
+
+/// Each worker in the configured order: whether it is up, and how busy it has been.
+pub async fn cluster(State(coordinator): State<Arc<Coordinator>>) -> Json<Vec<WorkerStatus>> {
+    Json(coordinator.worker_status().await)
 }
 
 // ---- GET /api/examples ----------------------------------------------------------------------

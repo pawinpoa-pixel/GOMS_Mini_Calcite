@@ -377,6 +377,16 @@ async fn a_worker_lost_mid_query_is_recovered_from() {
         let (rows, _) = cluster.run(sql).await.unwrap();
         compare(&rows, &expected).unwrap();
         assert_eq!(cluster.workers[victim].tasks_run(), 1);
+        // A status check sees it down and left out, and the others up with their counts.
+        let status = cluster.coordinator.worker_status().await;
+        for (index, worker) in status.iter().enumerate() {
+            assert_eq!(worker.url, cluster.urls[index]);
+            let alive = index != victim;
+            assert_eq!(worker.up, alive, "victim {victim}: {worker:?}");
+            assert_eq!(worker.skipped, !alive, "victim {victim}: {worker:?}");
+            let tasks = alive.then(|| cluster.workers[index].tasks_run());
+            assert_eq!(worker.tasks_run, tasks, "victim {victim}: {worker:?}");
+        }
     }
 }
 

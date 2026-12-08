@@ -119,8 +119,9 @@ single-partition scan, with no separate convention converter.
 ### Web console
 
 The coordinator also serves a web console at <http://127.0.0.1:7000/>. It has a SQL editor
-with a table browser and an Examples menu of the TPC-H queries, and shows each query's
-result together with its plan:
+with a table browser, an Examples menu of the TPC-H queries, and a Cluster card that shows
+each worker's health live (kill a worker and it turns red while queries keep working). It
+shows each query's result together with its plan:
 
 - **Rows**: the result as a table (the first 1000 rows).
 - **Optimizer**: the logical plan from the SQL, the rewrite rules that fired in each
@@ -131,7 +132,7 @@ result together with its plan:
 
 The page is compiled into the coordinator binary, so it needs no build step or separate
 server. It talks to the coordinator's JSON API (`POST /api/query`, `GET /api/tables`,
-`GET /api/examples`).
+`GET /api/examples`, `GET /api/cluster`).
 
 ### Worker failures
 

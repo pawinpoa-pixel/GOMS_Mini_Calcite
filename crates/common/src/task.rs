@@ -45,6 +45,15 @@ pub struct TaskResponse {
     pub rows: usize,
 }
 
+/// A worker's answer to `GET /stats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerStats {
+    /// How many tasks the worker has finished since it started.
+    pub tasks_run: usize,
+    /// How many task outputs it holds in memory.
+    pub outputs_held: usize,
+}
+
 /// The path, on the worker that ran it, where a task's output is served.
 pub fn output_path(query: u64, stage: usize, task: usize) -> String {
     format!("/queries/{query}/stages/{stage}/tasks/{task}/output")

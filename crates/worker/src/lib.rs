@@ -5,6 +5,7 @@
 //! | `POST /tasks` with a JSON `TaskRequest`                | runs it, then `{"rows": n}`       |
 //! | `GET /queries/{q}/stages/{s}/tasks/{t}/output`         | that task's output, Arrow IPC     |
 //! | `DELETE /queries/{q}`                                  | forgets every output of query `q` |
+//! | `GET /stats`                                           | `{"tasks_run": n, "outputs_held": m}` |
 //!
 //! A task first fetches the output of the stages it reads, from whichever workers ran
 //! them, then executes its plan fragment. Its output stays in memory until the query ends.
@@ -20,7 +21,7 @@ use axum::extract::{Json, Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use common::task::{ARROW_STREAM, TaskRequest, TaskResponse};
+use common::task::{ARROW_STREAM, TaskRequest, TaskResponse, WorkerStats};
 use exec::{ExecContext, ExecError, execute, ipc};
 use thiserror::Error;
 use tokio::task::JoinSet;
@@ -164,7 +165,15 @@ pub fn router(worker: Arc<Worker>) -> Router {
         )
         .route("/queries/{query}", delete(forget_query))
         .route("/health", get(|| async { "ok" }))
+        .route("/stats", get(stats))
         .with_state(worker)
+}
+
+async fn stats(State(worker): State<Arc<Worker>>) -> Json<WorkerStats> {
+    Json(WorkerStats {
+        tasks_run: worker.tasks_run(),
+        outputs_held: worker.outputs_held(),
+    })
 }
 
 async fn run_task(
@@ -267,6 +276,14 @@ mod tests {
         };
         worker.run_task(other_query).await.unwrap();
         assert_eq!(worker.outputs_held(), 8);
+        let Json(counts) = stats(State(worker.clone())).await;
+        assert_eq!(
+            counts,
+            WorkerStats {
+                tasks_run: 3,
+                outputs_held: 8
+            }
+        );
         assert_eq!(
             forget_query(State(worker.clone()), Path(1)).await,
             StatusCode::NO_CONTENT

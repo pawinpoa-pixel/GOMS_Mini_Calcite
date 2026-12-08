@@ -17,9 +17,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use adapters::Catalog;
-use common::task::{HashPartitioning, StageOutput, TaskRequest, TaskResponse, output_path};
+use common::task::{
+    HashPartitioning, StageOutput, TaskRequest, TaskResponse, WorkerStats, output_path,
+};
 use common::{Distribution, LogicalPlan, PhysicalPlan};
 use optimizer::Optimized;
+use serde::Serialize;
 use sql::{PlannedStatement, plan_sql};
 use tokio::task::JoinSet;
 
@@ -66,6 +69,20 @@ pub enum PlanSource {
 pub enum QueryResult {
     Rows(QueryOutput, Explanation),
     Explain(Explanation),
+}
+
+/// What a status check found out about one worker.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorkerStatus {
+    pub url: String,
+    /// It answered the check.
+    pub up: bool,
+    /// It failed during a query in the last few seconds, so new queries leave it out for now.
+    pub skipped: bool,
+    /// How long it took to answer, if it did.
+    pub latency_ms: Option<f64>,
+    /// How many tasks it has finished since it started, if it answered.
+    pub tasks_run: Option<usize>,
 }
 
 /// How a query is planned: the logical plan before and after the rewrite rules, the
@@ -275,6 +292,47 @@ impl Coordinator {
         }
         cleanups.join_all().await;
         result
+    }
+
+    /// Asks every worker for its `/stats`, all at once. Unlike the checks before a query,
+    /// this only looks: a worker that does not answer is not marked dead.
+    pub async fn worker_status(&self) -> Vec<WorkerStatus> {
+        let mut checks = JoinSet::new();
+        for (index, worker) in self.workers.iter().enumerate() {
+            let request = self
+                .client
+                .get(format!("{worker}/stats"))
+                .timeout(PROBE_TIMEOUT);
+            checks.spawn(async move {
+                let start = Instant::now();
+                let stats = match request.send().await {
+                    Ok(response) if response.status().is_success() => {
+                        response.json::<WorkerStats>().await.ok()
+                    }
+                    _ => None,
+                };
+                (index, stats, start.elapsed().as_secs_f64() * 1000.0)
+            });
+        }
+        let mut status: Vec<WorkerStatus> = self
+            .workers
+            .iter()
+            .map(|worker| WorkerStatus {
+                url: worker.clone(),
+                up: false,
+                skipped: self.is_dead(worker),
+                latency_ms: None,
+                tasks_run: None,
+            })
+            .collect();
+        for (index, stats, latency_ms) in checks.join_all().await {
+            if let Some(stats) = stats {
+                status[index].up = true;
+                status[index].latency_ms = Some(latency_ms);
+                status[index].tasks_run = Some(stats.tasks_run);
+            }
+        }
+        status
     }
 
     /// The workers that answer `/health` right now, not counting those that failed in the

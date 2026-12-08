@@ -18,6 +18,7 @@ pub use error::{CoordinatorError, Result};
 pub use fragment::{Parallelism, Stage, fragment};
 pub use schedule::{
     Coordinator, ExplainedStage, Explanation, PlanSource, QueryOutput, QueryResult, StageReport,
+    WorkerStatus,
 };
 
 #[cfg(test)]

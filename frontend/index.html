@@ -26,16 +26,28 @@
     </header>
 
     <main class="page">
-        <aside class="schema-card" aria-labelledby="schema-title">
-            <div class="schema-head">
-                <h2 id="schema-title">Tables</h2>
-                <span id="schema-note" class="schema-note"></span>
-            </div>
-            <input id="schema-filter" class="schema-filter" type="search"
-                   placeholder="Filter tables and columns" aria-label="Filter tables and columns">
-            <ul id="schema-list" class="schema-list">
-                <li class="schema-message">Loading tables…</li>
-            </ul>
+        <aside class="sidebar">
+            <section class="side-card cluster-card" aria-labelledby="cluster-title">
+                <div class="side-head">
+                    <h2 id="cluster-title">Cluster</h2>
+                    <span id="cluster-note" class="side-note"></span>
+                </div>
+                <ul id="worker-list" class="worker-list">
+                    <li class="side-message">Checking the workers…</li>
+                </ul>
+            </section>
+
+            <section class="side-card schema-card" aria-labelledby="schema-title">
+                <div class="side-head">
+                    <h2 id="schema-title">Tables</h2>
+                    <span id="schema-note" class="side-note"></span>
+                </div>
+                <input id="schema-filter" class="schema-filter" type="search"
+                       placeholder="Filter tables and columns" aria-label="Filter tables and columns">
+                <ul id="schema-list" class="schema-list">
+                    <li class="side-message">Loading tables…</li>
+                </ul>
+            </section>
         </aside>
 
         <div class="workspace">

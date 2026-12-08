@@ -11,6 +11,7 @@
     --surface-alt: #f9fafb;
     --ok: #15803d;
     --error: #b91c1c;
+    --warn: #b45309;
     --line: #b8bec8;
     --op-scan: #16a34a;
     --op-join: #9333ea;
@@ -41,6 +42,7 @@
         --surface-alt: #13171c;
         --ok: #4ade80;
         --error: #f87171;
+        --warn: #fbbf24;
         --line: #4a525e;
         --op-scan: #4ade80;
         --op-join: #c084fc;
@@ -158,35 +160,116 @@ body {
     white-space: nowrap;
 }
 
-/* The schema browser: every table, with its row count and columns. */
-.schema-card {
+/* The sidebar: the Cluster card over the Tables card. It stays in view while the page
+   scrolls, and the tables list scrolls inside it. */
+.sidebar {
     position: sticky;
     top: 80px;
     display: flex;
     flex-direction: column;
+    gap: 16px;
     max-height: calc(100vh - 104px);
-    overflow: hidden;
+}
+
+.side-card {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 10px;
 }
 
-.schema-head {
+.side-head {
     display: flex;
     align-items: baseline;
     gap: 10px;
     padding: 12px 14px 8px;
 }
 
-.schema-head h2 {
+.side-head h2 {
     margin: 0;
     font-size: 15px;
     font-weight: 600;
 }
 
-.schema-note {
+.side-note {
     color: var(--muted);
     font-size: 13px;
+}
+
+.side-message {
+    padding: 16px 8px;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.side-message.is-error {
+    color: var(--error);
+}
+
+/* The Cluster card: one row per worker, with a dot in its color from the task chips. */
+.worker-list {
+    margin: 0;
+    padding: 4px 6px 8px;
+    border-top: 1px solid var(--border);
+    list-style: none;
+}
+
+.worker-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 0 8px;
+    align-items: center;
+    padding: 5px 6px;
+}
+
+.worker-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--worker-color);
+}
+
+.worker-name {
+    overflow: hidden;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.worker-state {
+    color: var(--ok);
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.worker-tasks {
+    grid-column: 2 / -1;
+    color: var(--muted);
+    font-size: 11.5px;
+}
+
+.worker-row.is-down .worker-name {
+    color: var(--muted);
+    text-decoration: line-through;
+}
+
+.worker-row.is-down .worker-state {
+    color: var(--error);
+    font-weight: 600;
+}
+
+.worker-row.is-skipped .worker-state {
+    color: var(--warn);
+    font-weight: 600;
+}
+
+/* The Tables card: every table, with its row count and columns. */
+.schema-card {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
 }
 
 .schema-filter {
@@ -212,16 +295,6 @@ body {
     overflow-y: auto;
     border-top: 1px solid var(--border);
     list-style: none;
-}
-
-.schema-message {
-    padding: 16px 8px;
-    color: var(--muted);
-    font-size: 13px;
-}
-
-.schema-message.is-error {
-    color: var(--error);
 }
 
 .schema-table summary {
@@ -975,15 +1048,19 @@ body {
     color: var(--muted);
 }
 
-/* Below tablet width the tables list moves under the console and stops following the scroll. */
+/* Below tablet width the sidebar moves under the console and stops following the scroll. */
 @media (max-width: 900px) {
     .page {
         grid-template-columns: minmax(0, 1fr);
     }
 
-    .schema-card {
+    .sidebar {
         position: static;
         order: 1;
+        max-height: none;
+    }
+
+    .schema-card {
         max-height: 320px;
     }
 }

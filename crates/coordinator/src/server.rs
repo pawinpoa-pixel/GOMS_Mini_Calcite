@@ -6,8 +6,8 @@
 //!
 //! `GET /` serves the web frontend from the repository's `frontend/` folder, with its
 //! stylesheet and script. They are compiled into the binary, so the coordinator needs no
-//! files at run time. The page talks to `POST /api/query`, `GET /api/tables` and
-//! `GET /api/examples` (see [`crate::console`]).
+//! files at run time. The page talks to `POST /api/query`, `GET /api/tables`,
+//! `GET /api/examples` and `GET /api/cluster` (see [`crate::console`]).
 
 use std::sync::Arc;
 
@@ -44,6 +44,7 @@ pub fn router(coordinator: Arc<Coordinator>) -> Router {
         .route("/api/query", post(console::query))
         .route("/api/tables", get(console::tables))
         .route("/api/examples", get(console::examples))
+        .route("/api/cluster", get(console::cluster))
         .route("/query", post(query))
         .route("/health", get(|| async { "ok" }))
         .with_state(coordinator)
@@ -179,6 +180,15 @@ mod tests {
             .unwrap();
         assert_eq!(examples.as_array().unwrap().len(), 5, "{examples}");
         assert_eq!(examples[0]["name"], "TPC-H Q1");
+
+        // This coordinator has no workers to check.
+        let cluster: Value = reqwest::get(format!("{base}/api/cluster"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cluster, serde_json::json!([]));
 
         // A body that is not a query request is refused in JSON too.
         let response = reqwest::Client::new()
