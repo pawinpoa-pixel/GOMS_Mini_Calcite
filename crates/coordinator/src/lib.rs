@@ -6,6 +6,7 @@
 //! workers and fetches the result of the last stage as Arrow IPC.
 
 pub mod client;
+pub mod console;
 pub mod distribute;
 pub mod error;
 pub mod fragment;

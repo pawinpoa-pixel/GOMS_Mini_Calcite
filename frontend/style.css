@@ -7,6 +7,10 @@
     --muted: #5f6772;
     --accent: #2563eb;
     --accent-soft: #e5edfd;
+    --on-accent: #ffffff;
+    --surface-alt: #f9fafb;
+    --ok: #15803d;
+    --error: #b91c1c;
     --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     color-scheme: light dark;
@@ -21,6 +25,10 @@
         --muted: #98a1ad;
         --accent: #6b9cff;
         --accent-soft: #1d2a44;
+        --on-accent: #0f1216;
+        --surface-alt: #13171c;
+        --ok: #4ade80;
+        --error: #f87171;
     }
 }
 
@@ -102,7 +110,102 @@ body {
     white-space: nowrap;
 }
 
-/* On narrow screens the tag would crowd the bar, so only the name and links stay. */
+/* The SQL editor: a text box with a toolbar underneath. */
+.editor-card {
+    margin-top: 24px;
+    overflow: hidden;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+}
+
+.editor-card:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.editor {
+    display: block;
+    width: 100%;
+    min-height: 200px;
+    padding: 16px 18px;
+    border: 0;
+    outline: none;
+    resize: vertical;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 14px;
+    line-height: 1.6;
+    tab-size: 4;
+}
+
+.editor-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    background: var(--surface-alt);
+    border-top: 1px solid var(--border);
+}
+
+.button-primary {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 16px;
+    border: 0;
+    border-radius: 6px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.button-primary svg {
+    width: 11px;
+    height: 11px;
+}
+
+.button-primary:hover {
+    filter: brightness(1.08);
+}
+
+.button-primary:disabled {
+    opacity: 0.6;
+    cursor: progress;
+}
+
+.shortcut {
+    padding: 1px 6px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 12px;
+}
+
+/* The outcome of the last run, at the right end of the toolbar. */
+.status {
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 13px;
+    text-align: right;
+    white-space: pre-wrap;
+}
+
+.status-ok {
+    color: var(--ok);
+}
+
+.status-error {
+    color: var(--error);
+}
+
+/* On narrow screens (phones) hide the header tag, which would crowd the bar, and the
+   keyboard shortcut hint. */
 @media (max-width: 640px) {
     .app-header {
         padding: 0 16px;
@@ -114,6 +217,10 @@ body {
 
     .header-links {
         gap: 14px;
+    }
+
+    .shortcut {
+        display: none;
     }
 }
 

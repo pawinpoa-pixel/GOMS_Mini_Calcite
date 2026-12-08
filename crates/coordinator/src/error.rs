@@ -15,6 +15,10 @@ pub enum CoordinatorError {
     #[error("not supported yet: {0}")]
     Unsupported(String),
 
+    /// The rows of a finished query could not be read.
+    #[error("cannot read the query result: {0}")]
+    Result(String),
+
     #[error("worker request {url} failed: {message}")]
     Worker { url: String, message: String },
 }

@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 adapters = { path = "../adapters" }
+arrow = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
 common = { path = "../common" }

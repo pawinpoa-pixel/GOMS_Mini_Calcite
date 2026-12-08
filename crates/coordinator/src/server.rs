@@ -4,9 +4,9 @@
 //! an `x-stages` header saying how many tasks each stage ran. For `EXPLAIN ...` it answers
 //! with the distributed plan as text.
 //!
-//! `GET /` serves the web frontend from the repository's `frontend/` folder, and
-//! `GET /style.css` its stylesheet. Both are compiled into the binary, so the coordinator
-//! needs no files at run time.
+//! `GET /` serves the web frontend from the repository's `frontend/` folder, with its
+//! stylesheet and script. They are compiled into the binary, so the coordinator needs no
+//! files at run time. The page talks to `POST /api/query` (see [`crate::console`]).
 
 use std::sync::Arc;
 
@@ -14,10 +14,11 @@ use axum::Router;
 use axum::extract::{Json, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use common::task::ARROW_STREAM;
 use serde::{Deserialize, Serialize};
 
+use crate::console;
 use crate::error::CoordinatorError;
 use crate::schedule::{Coordinator, QueryResult};
 
@@ -29,25 +30,36 @@ pub struct QueryRequest {
     pub sql: String,
 }
 
-/// The frontend's start page and its stylesheet.
+/// The frontend's files.
 const INDEX_HTML: &str = include_str!("../../../frontend/index.html");
 const STYLE_CSS: &str = include_str!("../../../frontend/style.css");
+const APP_JS: &str = include_str!("../../../frontend/app.js");
 
 pub fn router(coordinator: Arc<Coordinator>) -> Router {
     Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
-        .route(
-            "/style.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    STYLE_CSS,
-                )
-            }),
-        )
+        .route("/style.css", frontend_file("text/css", STYLE_CSS))
+        .route("/app.js", frontend_file("text/javascript", APP_JS))
+        .route("/api/query", post(console::query))
         .route("/query", post(query))
         .route("/health", get(|| async { "ok" }))
         .with_state(coordinator)
+}
+
+fn frontend_file<S: Clone + Send + Sync + 'static>(
+    content_type: &'static str,
+    body: &'static str,
+) -> MethodRouter<S> {
+    let content_type = format!("{content_type}; charset=utf-8");
+    get(move || async move { ([(header::CONTENT_TYPE, content_type)], body) })
+}
+
+/// The HTTP status for a failed query: the client's fault or the server's.
+pub(crate) fn error_status(error: &CoordinatorError) -> StatusCode {
+    match error {
+        CoordinatorError::Sql(_) | CoordinatorError::Unsupported(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 async fn query(
@@ -67,34 +79,39 @@ async fn query(
             (headers, output.ipc).into_response()
         }
         Ok(QueryResult::Explain(text)) => text.into_response(),
-        Err(e) => {
-            let status = match e {
-                CoordinatorError::Sql(_) | CoordinatorError::Unsupported(_) => {
-                    StatusCode::BAD_REQUEST
-                }
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, e.to_string()).into_response()
-        }
+        Err(e) => (error_status(&e), e.to_string()).into_response(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use adapters::Catalog;
+    use adapters::{Catalog, MemTable};
+    use common::{DataType, Field, Schema};
+    use serde_json::Value;
 
     use super::*;
 
-    #[tokio::test]
-    async fn serves_the_frontend_files() {
-        let coordinator = Arc::new(Coordinator::new(Catalog::new(), vec![]));
+    /// Serves a coordinator without workers, over one empty table `t(k)`, on a free port.
+    async fn serve() -> String {
+        let mut catalog = Catalog::new();
+        let schema = Schema::new(vec![Field::qualified("t", "k", DataType::Int64)]);
+        catalog.register(Arc::new(
+            MemTable::try_new("t", schema, vec![vec![]]).unwrap(),
+        ));
+        let coordinator = Arc::new(Coordinator::new(catalog, vec![]));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router(coordinator)).await.unwrap() });
+        base
+    }
 
+    #[tokio::test]
+    async fn serves_the_frontend_files() {
+        let base = serve().await;
         for (path, content_type, body) in [
             ("/", "text/html", INDEX_HTML),
             ("/style.css", "text/css", STYLE_CSS),
+            ("/app.js", "text/javascript", APP_JS),
         ] {
             let response = reqwest::get(format!("{base}{path}")).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{path}");
@@ -102,5 +119,40 @@ mod tests {
             assert!(served.starts_with(content_type), "{path}: {served}");
             assert_eq!(response.text().await.unwrap(), body, "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_console_api_answers_in_json() {
+        let base = serve().await;
+        let ask = |sql: &str| {
+            let request = reqwest::Client::new()
+                .post(format!("{base}/api/query"))
+                .json(&QueryRequest { sql: sql.into() });
+            async move {
+                let response = request.send().await.unwrap();
+                (response.status(), response.json::<Value>().await.unwrap())
+            }
+        };
+
+        let (status, reply) = ask("EXPLAIN SELECT k FROM t").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["kind"], "explain");
+        assert!(
+            reply["text"].as_str().unwrap().starts_with("Planner:"),
+            "{reply}"
+        );
+        assert!(reply["elapsed_ms"].is_f64());
+
+        let (status, reply) = ask("SELECT nope FROM t").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(reply["error"].as_str().unwrap().contains("nope"), "{reply}");
+
+        // Running needs workers, and this coordinator has none.
+        let (status, reply) = ask("SELECT k FROM t").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            reply["error"].as_str().unwrap().contains("without workers"),
+            "{reply}"
+        );
     }
 }
