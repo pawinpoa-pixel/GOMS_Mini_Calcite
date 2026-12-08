@@ -5,6 +5,9 @@
 //! every value as text (`null` for NULL), or the EXPLAIN text, and how long the query took. At most
 //! [`MAX_ROWS`] rows are sent; `row_count` is the full count. A failed query answers with
 //! an error status and `{"error": "..."}`.
+//!
+//! `GET /api/tables` lists the tables queries can read, with their row counts and columns,
+//! for the console's schema browser.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -17,6 +20,8 @@ use arrow::util::display::{ArrayFormatter, FormatOptions};
 use axum::extract::{Json, State};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+
+use adapters::Catalog;
 
 use crate::error::{CoordinatorError, Result};
 use crate::schedule::{Coordinator, QueryResult};
@@ -55,6 +60,48 @@ pub struct Table {
     pub rows: Vec<Vec<Option<String>>>,
     /// How many rows the query returned, including those not sent.
     pub row_count: usize,
+}
+
+/// One table in the schema browser.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct TableInfo {
+    pub name: String,
+    /// The row count the planner estimates with.
+    pub rows: u64,
+    pub columns: Vec<ColumnInfo>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct ColumnInfo {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub data_type: String,
+}
+
+pub async fn tables(State(coordinator): State<Arc<Coordinator>>) -> Json<Vec<TableInfo>> {
+    Json(table_list(coordinator.catalog()))
+}
+
+/// Every table in the catalog, sorted by name.
+pub fn table_list(catalog: &Catalog) -> Vec<TableInfo> {
+    catalog
+        .table_names()
+        .into_iter()
+        .filter_map(|name| catalog.get(name).ok())
+        .map(|table| TableInfo {
+            name: table.name().to_string(),
+            rows: table.statistics().row_count,
+            columns: table
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| ColumnInfo {
+                    name: field.name.clone(),
+                    data_type: field.data_type.to_string(),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 pub async fn query(
@@ -199,6 +246,38 @@ mod tests {
         assert_eq!(table.rows.len(), MAX_ROWS);
         assert_eq!(table.row_count, 1400);
         assert_eq!(table.rows[MAX_ROWS - 1][0].as_deref(), Some("999"));
+    }
+
+    #[test]
+    fn tables_are_listed_with_rows_and_columns() {
+        let mut catalog = Catalog::new();
+        let schema = common::Schema::new(vec![
+            common::Field::qualified("orders", "o_id", common::DataType::Int64),
+            common::Field::qualified("orders", "o_note", common::DataType::Utf8),
+        ]);
+        let rows = batch(vec![1, 2, 3], vec![None; 3], vec![0.0; 3])
+            .project(&[0, 1])
+            .unwrap();
+        catalog.register(Arc::new(
+            adapters::MemTable::try_new("orders", schema.clone(), vec![vec![rows]]).unwrap(),
+        ));
+        catalog.register(Arc::new(
+            adapters::MemTable::try_new("empty", schema, vec![vec![]]).unwrap(),
+        ));
+        let list = table_list(&catalog);
+        assert_eq!(
+            list.iter()
+                .map(|t| (t.name.as_str(), t.rows))
+                .collect::<Vec<_>>(),
+            [("empty", 0), ("orders", 3)]
+        );
+        assert_eq!(
+            serde_json::to_value(&list[1].columns).unwrap(),
+            json!([
+                { "name": "o_id", "type": "BIGINT" },
+                { "name": "o_note", "type": "VARCHAR" }
+            ])
+        );
     }
 
     #[test]

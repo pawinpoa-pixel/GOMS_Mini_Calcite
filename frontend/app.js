@@ -1,4 +1,5 @@
-// The query console: sends the SQL in the editor to the coordinator and shows the result.
+// The query console: sends the SQL in the editor to the coordinator and shows the result,
+// and lists the tables it can query.
 
 const editor = document.getElementById("sql");
 const runButton = document.getElementById("run");
@@ -6,6 +7,9 @@ const runLabel = document.getElementById("run-label");
 const statusLine = document.getElementById("status");
 const results = document.getElementById("results");
 const resultsNote = document.getElementById("results-note");
+const schemaList = document.getElementById("schema-list");
+const schemaNote = document.getElementById("schema-note");
+const schemaFilter = document.getElementById("schema-filter");
 
 const isMac = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform);
 document.getElementById("shortcut").textContent = isMac ? "⌘ Enter" : "Ctrl Enter";
@@ -130,7 +134,102 @@ async function runQuery() {
     }
 }
 
+// Puts text in the editor through the browser's own editing, so ⌘Z / Ctrl+Z undoes it.
+// With `replaceAll` it replaces the whole query; otherwise it goes in at the cursor.
+function writeToEditor(text, replaceAll = false) {
+    editor.focus();
+    if (replaceAll) {
+        editor.select();
+    }
+    if (!document.execCommand("insertText", false, text)) {
+        editor.setRangeText(text, editor.selectionStart, editor.selectionEnd, "end");
+    }
+}
+
+const compactNumber = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+
+function tableEntry(table) {
+    const details = element("details", "schema-table");
+    details.dataset.name = table.name;
+
+    const summary = element("summary");
+    const preview = element("button", "table-preview", "Preview");
+    preview.type = "button";
+    preview.title = `Run SELECT * FROM ${table.name} LIMIT 100`;
+    preview.addEventListener("click", (event) => {
+        event.preventDefault(); // Keep the table open or closed as it was.
+        writeToEditor(`SELECT *\nFROM ${table.name}\nLIMIT 100`, true);
+        runQuery();
+    });
+    const rows = element("span", "table-rows", compactNumber.format(table.rows));
+    rows.title = plural(table.rows, "row");
+    summary.append(element("span", "table-name", table.name), preview, rows);
+
+    const columns = element("ul", "column-list");
+    for (const column of table.columns) {
+        const item = element("button", "column-item");
+        item.type = "button";
+        item.title = `Insert ${column.name}`;
+        item.dataset.name = column.name;
+        item.append(element("span", "", column.name), element("span", "column-type", column.type));
+        item.addEventListener("click", () => writeToEditor(column.name));
+        const li = element("li");
+        li.append(item);
+        columns.append(li);
+    }
+
+    details.append(summary, columns);
+    const li = element("li");
+    li.append(details);
+    return li;
+}
+
+// Shows only the tables whose name or a column's name contains the filter text, and opens
+// the tables that match through a column. Clearing the filter closes them again.
+function filterTables() {
+    const text = schemaFilter.value.trim().toLowerCase();
+    for (const details of schemaList.querySelectorAll(".schema-table")) {
+        const tableMatches = details.dataset.name.includes(text);
+        let columnMatches = false;
+        for (const item of details.querySelectorAll(".column-item")) {
+            const matches = text === "" || tableMatches || item.dataset.name.includes(text);
+            item.parentElement.hidden = !matches;
+            columnMatches ||= text !== "" && item.dataset.name.includes(text);
+        }
+        details.parentElement.hidden = !(tableMatches || columnMatches);
+        const openForFilter = columnMatches && !tableMatches;
+        if (openForFilter && !details.open) {
+            details.open = true;
+            details.dataset.filterOpened = "yes";
+        } else if (!openForFilter && details.dataset.filterOpened) {
+            details.open = false;
+        }
+        if (!openForFilter) {
+            delete details.dataset.filterOpened;
+        }
+    }
+}
+
+async function loadTables() {
+    try {
+        const response = await fetch("/api/tables");
+        if (!response.ok) {
+            throw new Error(`the server answered ${response.status}`);
+        }
+        const tables = await response.json();
+        schemaNote.textContent = String(tables.length);
+        if (tables.length === 0) {
+            schemaList.replaceChildren(element("li", "schema-message", "The catalog has no tables."));
+            return;
+        }
+        schemaList.replaceChildren(...tables.map(tableEntry));
+    } catch (error) {
+        schemaList.replaceChildren(element("li", "schema-message is-error", `Cannot load the tables: ${error.message}`));
+    }
+}
+
 runButton.addEventListener("click", runQuery);
+schemaFilter.addEventListener("input", filterTables);
 
 editor.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
@@ -138,3 +237,5 @@ editor.addEventListener("keydown", (event) => {
         runQuery();
     }
 });
+
+loadTables();

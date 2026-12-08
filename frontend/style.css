@@ -45,6 +45,30 @@ body {
     line-height: 1.5;
 }
 
+/* The page body, centered with a maximum width: the tables list, then the console. */
+.page {
+    display: grid;
+    grid-template-columns: 260px minmax(0, 1fr);
+    gap: 24px;
+    align-items: start;
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 24px;
+}
+
+.page-title h1 {
+    margin: 0 0 6px;
+    font-size: 26px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+}
+
+.page-title p {
+    max-width: 760px;
+    margin: 0;
+    color: var(--muted);
+}
+
 /* The bar across the top: logo and name on the left, links on the right. */
 .app-header {
     position: sticky;
@@ -108,6 +132,173 @@ body {
 .brand-tag,
 .header-links a {
     white-space: nowrap;
+}
+
+/* The schema browser: every table, with its row count and columns. */
+.schema-card {
+    position: sticky;
+    top: 80px;
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 104px);
+    overflow: hidden;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+}
+
+.schema-head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 12px 14px 8px;
+}
+
+.schema-head h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.schema-note {
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.schema-filter {
+    margin: 0 12px 10px;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    outline: none;
+    background: var(--surface-alt);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+}
+
+.schema-filter:focus {
+    border-color: var(--accent);
+}
+
+.schema-list {
+    flex: 1;
+    margin: 0;
+    padding: 0 6px 10px;
+    overflow-y: auto;
+    border-top: 1px solid var(--border);
+    list-style: none;
+}
+
+.schema-message {
+    padding: 16px 8px;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.schema-message.is-error {
+    color: var(--error);
+}
+
+.schema-table summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 4px;
+    padding: 5px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+}
+
+.schema-table summary::-webkit-details-marker {
+    display: none;
+}
+
+.schema-table summary:hover {
+    background: var(--surface-alt);
+}
+
+/* A small arrow that turns down when the table is open. */
+.schema-table summary::before {
+    content: "";
+    flex: none;
+    width: 0;
+    height: 0;
+    border-top: 4px solid transparent;
+    border-bottom: 4px solid transparent;
+    border-left: 5px solid var(--muted);
+    transition: transform 0.12s;
+}
+
+.schema-table[open] summary::before {
+    transform: rotate(90deg);
+}
+
+.table-name {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.table-rows {
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+/* "Preview" shows only while the pointer is over the table, or the button has focus. */
+.table-preview {
+    padding: 1px 7px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--surface);
+    color: var(--accent);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    opacity: 0;
+}
+
+.schema-table summary:hover .table-preview,
+.table-preview:focus-visible {
+    opacity: 1;
+}
+
+.table-preview:hover {
+    border-color: var(--accent);
+}
+
+.column-list {
+    margin: 0 0 4px 17px;
+    padding: 0 0 0 8px;
+    border-left: 1px solid var(--border);
+    list-style: none;
+}
+
+.column-item {
+    display: flex;
+    gap: 8px;
+    width: 100%;
+    padding: 2px 6px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    text-align: left;
+    cursor: pointer;
+}
+
+.column-item:hover {
+    background: var(--accent-soft);
+}
+
+.column-item .column-type {
+    margin-left: auto;
 }
 
 /* The SQL editor: a text box with a toolbar underneath. */
@@ -329,6 +520,19 @@ body {
     line-height: 1.55;
 }
 
+/* Below tablet width the tables list moves under the console and stops following the scroll. */
+@media (max-width: 900px) {
+    .page {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .schema-card {
+        position: static;
+        order: 1;
+        max-height: 320px;
+    }
+}
+
 /* On narrow screens (phones) hide the header tag, which would crowd the bar, and the
    keyboard shortcut hint. */
 @media (max-width: 640px) {
@@ -347,24 +551,4 @@ body {
     .shortcut {
         display: none;
     }
-}
-
-/* The page body, centered with a maximum width. */
-.page {
-    max-width: 1200px;
-    margin: 0 auto;
-    padding: 32px 24px;
-}
-
-.page-title h1 {
-    margin: 0 0 6px;
-    font-size: 26px;
-    font-weight: 650;
-    letter-spacing: -0.02em;
-}
-
-.page-title p {
-    max-width: 760px;
-    margin: 0;
-    color: var(--muted);
 }

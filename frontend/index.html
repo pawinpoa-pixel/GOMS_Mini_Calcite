@@ -26,41 +26,55 @@
     </header>
 
     <main class="page">
-        <section class="page-title">
-            <h1>Query Console</h1>
-            <p>
-                Run SQL over the TPC-H tables. Mini-Calcite parses each query into relational
-                algebra, optimizes it with rewrite rules and a cost-based Volcano planner, and
-                runs it on a coordinator and its workers.
-            </p>
-        </section>
+        <aside class="schema-card" aria-labelledby="schema-title">
+            <div class="schema-head">
+                <h2 id="schema-title">Tables</h2>
+                <span id="schema-note" class="schema-note"></span>
+            </div>
+            <input id="schema-filter" class="schema-filter" type="search"
+                   placeholder="Filter tables and columns" aria-label="Filter tables and columns">
+            <ul id="schema-list" class="schema-list">
+                <li class="schema-message">Loading tables…</li>
+            </ul>
+        </aside>
 
-        <section class="editor-card" aria-label="SQL editor">
-            <textarea id="sql" class="editor" spellcheck="false" autocapitalize="off"
-                      autocomplete="off" aria-label="SQL query">SELECT n_name, count(*) AS suppliers
+        <div class="workspace">
+            <section class="page-title">
+                <h1>Query Console</h1>
+                <p>
+                    Run SQL over the TPC-H tables. Mini-Calcite parses each query into relational
+                    algebra, optimizes it with rewrite rules and a cost-based Volcano planner, and
+                    runs it on a coordinator and its workers.
+                </p>
+            </section>
+
+            <section class="editor-card" aria-label="SQL editor">
+                <textarea id="sql" class="editor" spellcheck="false" autocapitalize="off"
+                          autocomplete="off" aria-label="SQL query">SELECT n_name, count(*) AS suppliers
 FROM supplier
 JOIN nation ON s_nationkey = n_nationkey
 GROUP BY n_name
 ORDER BY suppliers DESC</textarea>
-            <div class="editor-toolbar">
-                <button id="run" class="button-primary" type="button">
-                    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.5v9l7.5-4.5z" fill="currentColor"/></svg>
-                    <span id="run-label">Run</span>
-                </button>
-                <kbd id="shortcut" class="shortcut"></kbd>
-                <span id="status" class="status" role="status" aria-live="polite"></span>
-            </div>
-        </section>
+                <div class="editor-toolbar">
+                    <button id="run" class="button-primary" type="button">
+                        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.5v9l7.5-4.5z" fill="currentColor"/></svg>
+                        <span id="run-label">Run</span>
+                    </button>
+                    <kbd id="shortcut" class="shortcut"></kbd>
+                    <span id="status" class="status" role="status" aria-live="polite"></span>
+                </div>
+            </section>
 
-        <section class="results-card" aria-labelledby="results-title">
-            <div class="results-head">
-                <h2 id="results-title">Results</h2>
-                <span id="results-note" class="results-note"></span>
-            </div>
-            <div id="results" class="results-body">
-                <p class="results-message">Run a query to see its results here.</p>
-            </div>
-        </section>
+            <section class="results-card" aria-labelledby="results-title">
+                <div class="results-head">
+                    <h2 id="results-title">Results</h2>
+                    <span id="results-note" class="results-note"></span>
+                </div>
+                <div id="results" class="results-body">
+                    <p class="results-message">Run a query to see its results here.</p>
+                </div>
+            </section>
+        </div>
     </main>
 
     <script src="/app.js" defer></script>

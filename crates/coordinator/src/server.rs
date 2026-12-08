@@ -6,7 +6,8 @@
 //!
 //! `GET /` serves the web frontend from the repository's `frontend/` folder, with its
 //! stylesheet and script. They are compiled into the binary, so the coordinator needs no
-//! files at run time. The page talks to `POST /api/query` (see [`crate::console`]).
+//! files at run time. The page talks to `POST /api/query` and `GET /api/tables` (see
+//! [`crate::console`]).
 
 use std::sync::Arc;
 
@@ -41,6 +42,7 @@ pub fn router(coordinator: Arc<Coordinator>) -> Router {
         .route("/style.css", frontend_file("text/css", STYLE_CSS))
         .route("/app.js", frontend_file("text/javascript", APP_JS))
         .route("/api/query", post(console::query))
+        .route("/api/tables", get(console::tables))
         .route("/query", post(query))
         .route("/health", get(|| async { "ok" }))
         .with_state(coordinator)
@@ -146,6 +148,19 @@ mod tests {
         let (status, reply) = ask("SELECT nope FROM t").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(reply["error"].as_str().unwrap().contains("nope"), "{reply}");
+
+        let tables: Value = reqwest::get(format!("{base}/api/tables"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            tables,
+            serde_json::json!([
+                { "name": "t", "rows": 0, "columns": [{ "name": "k", "type": "BIGINT" }] }
+            ])
+        );
 
         // Running needs workers, and this coordinator has none.
         let (status, reply) = ask("SELECT k FROM t").await;

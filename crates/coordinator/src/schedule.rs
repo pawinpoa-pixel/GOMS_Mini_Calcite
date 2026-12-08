@@ -112,6 +112,11 @@ impl Coordinator {
         }
     }
 
+    /// The tables queries can read.
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
     /// Gives up on a worker whose task takes longer than `timeout`.
     pub fn with_task_timeout(mut self, timeout: Duration) -> Self {
         self.task_timeout = timeout;
