@@ -1,32 +1,38 @@
 //! The JSON API behind the web console.
 //!
 //! `POST /api/query` with `{"sql": "..."}` runs the query like `POST /query`, but answers
-//! with JSON a browser can read directly: the column names and SQL types and the rows,
-//! every value as text (`null` for NULL), and the plan: the logical plan before and after
-//! the rewrite rules with the rules that fired, the stages of the distributed plan as trees
-//! of operators with the tasks each stage ran, and the plan as text. `EXPLAIN` answers with the plan
-//! alone. Both say how long the query took. At most [`MAX_ROWS`] rows are sent;
-//! `row_count` is the full count. A failed query answers with an error status and
-//! `{"error": "..."}`.
+//! with JSON a browser can read directly:
+//!
+//! - the result: column names, SQL types and rows, every value as text (`null` for NULL).
+//!   At most [`MAX_ROWS`] rows are sent; `row_count` is the full count;
+//! - the plan: the logical plan before and after the rewrite rules, the rules that fired,
+//!   the stages of the distributed plan as trees of operators with the tasks each stage
+//!   ran, and the plan as text;
+//! - how long the query took.
+//!
+//! `EXPLAIN` answers with the plan alone. A failed query, or a request that is not such
+//! JSON, answers with an error status and `{"error": "..."}`.
 //!
 //! `GET /api/tables` lists the tables queries can read, with their row counts and columns,
-//! for the console's schema browser.
+//! for the console's schema browser. `GET /api/examples` lists the TPC-H test queries in
+//! `queries/`, for its Examples menu.
 
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Instant;
 
+use adapters::Catalog;
 use arrow::array::Array;
+use arrow::error::ArrowError;
 use arrow::ipc::reader::StreamReader;
 use arrow::record_batch::RecordBatch;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Json, State};
 use axum::response::{IntoResponse, Response};
 use common::{LogicalPlan, PhysicalPlan};
 use optimizer::hep::Firing;
 use serde::Serialize;
-
-use adapters::Catalog;
 
 use crate::error::{CoordinatorError, Result};
 use crate::schedule::{Coordinator, ExplainedStage, Explanation, QueryResult, StageReport};
@@ -35,6 +41,47 @@ use crate::server::{QueryRequest, error_status};
 /// The most rows sent to the browser for one query.
 pub const MAX_ROWS: usize = 1000;
 
+// ---- POST /api/query ------------------------------------------------------------------------
+
+pub async fn query(
+    State(coordinator): State<Arc<Coordinator>>,
+    request: std::result::Result<Json<QueryRequest>, JsonRejection>,
+) -> Response {
+    let request = match request {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            let body = ErrorReply {
+                error: rejection.body_text(),
+            };
+            return (rejection.status(), Json(body)).into_response();
+        }
+    };
+    let start = Instant::now();
+    let result = coordinator.query(&request.sql).await;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let reply = result.and_then(|result| match result {
+        QueryResult::Rows(output, explanation) => Ok(ConsoleReply::Rows {
+            table: table(&output.ipc)?,
+            plan: PlanView::new(explanation, &output.stages),
+            elapsed_ms,
+        }),
+        QueryResult::Explain(explanation) => Ok(ConsoleReply::Explain {
+            plan: PlanView::new(explanation, &[]),
+            elapsed_ms,
+        }),
+    });
+    match reply {
+        Ok(reply) => Json(reply).into_response(),
+        Err(e) => {
+            let body = ErrorReply {
+                error: e.to_string(),
+            };
+            (error_status(&e), Json(body)).into_response()
+        }
+    }
+}
+
+/// A successful answer, tagged `"kind": "rows"` or `"kind": "explain"`.
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ConsoleReply {
@@ -49,6 +96,83 @@ pub enum ConsoleReply {
         elapsed_ms: f64,
     },
 }
+
+/// The body of a failed query's answer.
+#[derive(Debug, Serialize)]
+pub struct ErrorReply {
+    pub error: String,
+}
+
+// ---- The result as text ---------------------------------------------------------------------
+
+/// A query result as text, ready to show.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Table {
+    pub columns: Vec<String>,
+    /// Each column's SQL type, such as `BIGINT` or `VARCHAR`.
+    pub types: Vec<String>,
+    /// The first [`MAX_ROWS`] rows; `None` is NULL.
+    pub rows: Vec<Vec<Option<String>>>,
+    /// How many rows the query returned, including those not sent.
+    pub row_count: usize,
+}
+
+/// Reads a query result, an Arrow IPC stream, into text.
+fn table(ipc: &[u8]) -> Result<Table> {
+    let unreadable = |e: ArrowError| CoordinatorError::Result(e.to_string());
+    let reader = StreamReader::try_new(Cursor::new(ipc), None).map_err(unreadable)?;
+    let schema = reader.schema();
+    let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
+    let types = schema
+        .fields()
+        .iter()
+        .map(|f| match common::DataType::from_arrow(f.data_type()) {
+            Ok(data_type) => data_type.to_string(),
+            Err(_) => f.data_type().to_string(),
+        })
+        .collect();
+    let mut rows = Vec::new();
+    let mut row_count = 0;
+    for batch in reader {
+        let batch = batch.map_err(unreadable)?;
+        row_count += batch.num_rows();
+        let room = MAX_ROWS - rows.len();
+        if room > 0 {
+            let shown = batch.slice(0, room.min(batch.num_rows()));
+            rows.extend(format_rows(&shown).map_err(unreadable)?);
+        }
+    }
+    Ok(Table {
+        columns,
+        types,
+        rows,
+        row_count,
+    })
+}
+
+fn format_rows(batch: &RecordBatch) -> Result<Vec<Vec<Option<String>>>, ArrowError> {
+    let options = FormatOptions::default();
+    let formatters = batch
+        .columns()
+        .iter()
+        .map(|column| ArrayFormatter::try_new(column.as_ref(), &options))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = (0..batch.num_rows())
+        .map(|row| {
+            batch
+                .columns()
+                .iter()
+                .zip(&formatters)
+                .map(|(column, formatter)| {
+                    (!column.is_null(row)).then(|| formatter.value(row).to_string())
+                })
+                .collect()
+        })
+        .collect();
+    Ok(rows)
+}
+
+// ---- The plan -------------------------------------------------------------------------------
 
 /// How a query is planned, for drawing.
 #[derive(Debug, PartialEq, Serialize)]
@@ -105,53 +229,6 @@ impl PlanView {
     }
 }
 
-/// The rules that fired in one run of a rewrite phase, in order of first firing.
-#[derive(Debug, PartialEq, Serialize)]
-pub struct RulePhase {
-    pub phase: String,
-    pub rules: Vec<RuleCount>,
-}
-
-#[derive(Debug, PartialEq, Serialize)]
-pub struct RuleCount {
-    pub rule: String,
-    /// How many times the rule rewrote the plan in this phase.
-    pub count: usize,
-}
-
-/// Groups rule firings by phase, counting each rule's firings.
-fn rule_phases(fired: &[Firing]) -> Vec<RulePhase> {
-    let mut phases: Vec<RulePhase> = Vec::new();
-    for firing in fired {
-        if phases.last().is_none_or(|last| last.phase != firing.phase) {
-            phases.push(RulePhase {
-                phase: firing.phase.to_string(),
-                rules: Vec::new(),
-            });
-        }
-        let rules = &mut phases.last_mut().expect("just pushed").rules;
-        match rules.iter_mut().find(|r| r.rule == firing.rule) {
-            Some(count) => count.count += 1,
-            None => rules.push(RuleCount {
-                rule: firing.rule.to_string(),
-                count: 1,
-            }),
-        }
-    }
-    phases
-}
-
-/// One task of a stage that ran.
-#[derive(Debug, PartialEq, Serialize)]
-pub struct TaskRun {
-    /// The worker's URL.
-    pub worker: String,
-    /// The partition of the stage's table that the task read, if it read one.
-    pub partition: Option<usize>,
-    /// How many rows the task produced.
-    pub rows: usize,
-}
-
 /// One stage of an explained plan, for drawing.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct StageView {
@@ -164,6 +241,29 @@ pub struct StageView {
     /// The tasks the stage ran; empty for `EXPLAIN`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ran: Vec<TaskRun>,
+}
+
+impl From<ExplainedStage> for StageView {
+    fn from(stage: ExplainedStage) -> Self {
+        StageView {
+            id: stage.id,
+            tasks: stage.tasks,
+            output: stage.output.map(|d| d.to_string()),
+            plan: plan_node(&stage.plan),
+            ran: Vec::new(),
+        }
+    }
+}
+
+/// One task of a stage that ran.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct TaskRun {
+    /// The worker's URL.
+    pub worker: String,
+    /// The partition of the stage's table that the task read, if it read one.
+    pub partition: Option<usize>,
+    /// How many rows the task produced.
+    pub rows: usize,
 }
 
 /// An operator in a stage's plan.
@@ -179,20 +279,8 @@ pub struct PlanNode {
     pub children: Vec<PlanNode>,
 }
 
-impl From<ExplainedStage> for StageView {
-    fn from(stage: ExplainedStage) -> Self {
-        StageView {
-            id: stage.id,
-            tasks: stage.tasks,
-            output: stage.output.map(|d| d.to_string()),
-            plan: plan_node(&stage.plan),
-            ran: Vec::new(),
-        }
-    }
-}
-
 /// A physical plan as a tree of nodes, each split from its EXPLAIN line `Name(arg, arg)`.
-pub fn plan_node(plan: &PhysicalPlan) -> PlanNode {
+fn plan_node(plan: &PhysicalPlan) -> PlanNode {
     let stage = match plan {
         PhysicalPlan::StageInput { stage, .. } => Some(*stage),
         _ => None,
@@ -202,7 +290,7 @@ pub fn plan_node(plan: &PhysicalPlan) -> PlanNode {
 }
 
 /// A logical plan as a tree of nodes, like [`plan_node`].
-pub fn logical_node(plan: &LogicalPlan) -> PlanNode {
+fn logical_node(plan: &LogicalPlan) -> PlanNode {
     let children = plan.inputs().into_iter().map(logical_node).collect();
     node(&plan.describe(), None, children)
 }
@@ -243,23 +331,43 @@ fn split_arguments(args: &str) -> Vec<String> {
     items
 }
 
-/// The body of a failed query's answer.
-#[derive(Debug, Serialize)]
-pub struct ErrorReply {
-    pub error: String,
+/// The rules that fired in one run of a rewrite phase, in order of first firing.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct RulePhase {
+    pub phase: String,
+    pub rules: Vec<RuleCount>,
 }
 
-/// A query result as text, ready to show.
 #[derive(Debug, PartialEq, Serialize)]
-pub struct Table {
-    pub columns: Vec<String>,
-    /// Each column's SQL type, such as `BIGINT` or `VARCHAR`.
-    pub types: Vec<String>,
-    /// The first [`MAX_ROWS`] rows; `None` is NULL.
-    pub rows: Vec<Vec<Option<String>>>,
-    /// How many rows the query returned, including those not sent.
-    pub row_count: usize,
+pub struct RuleCount {
+    pub rule: String,
+    /// How many times the rule rewrote the plan in this phase.
+    pub count: usize,
 }
+
+/// Groups rule firings by phase, counting each rule's firings.
+fn rule_phases(fired: &[Firing]) -> Vec<RulePhase> {
+    let mut phases: Vec<RulePhase> = Vec::new();
+    for firing in fired {
+        if phases.last().is_none_or(|last| last.phase != firing.phase) {
+            phases.push(RulePhase {
+                phase: firing.phase.to_string(),
+                rules: Vec::new(),
+            });
+        }
+        let rules = &mut phases.last_mut().expect("just pushed").rules;
+        match rules.iter_mut().find(|r| r.rule == firing.rule) {
+            Some(count) => count.count += 1,
+            None => rules.push(RuleCount {
+                rule: firing.rule.to_string(),
+                count: 1,
+            }),
+        }
+    }
+    phases
+}
+
+// ---- GET /api/tables ------------------------------------------------------------------------
 
 /// One table in the schema browser.
 #[derive(Debug, PartialEq, Serialize)]
@@ -282,7 +390,7 @@ pub async fn tables(State(coordinator): State<Arc<Coordinator>>) -> Json<Vec<Tab
 }
 
 /// Every table in the catalog, sorted by name.
-pub fn table_list(catalog: &Catalog) -> Vec<TableInfo> {
+fn table_list(catalog: &Catalog) -> Vec<TableInfo> {
     catalog
         .table_names()
         .into_iter()
@@ -303,88 +411,73 @@ pub fn table_list(catalog: &Catalog) -> Vec<TableInfo> {
         .collect()
 }
 
-pub async fn query(
-    State(coordinator): State<Arc<Coordinator>>,
-    Json(request): Json<QueryRequest>,
-) -> Response {
-    let start = Instant::now();
-    let result = coordinator.query(&request.sql).await;
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let reply = result.and_then(|result| match result {
-        QueryResult::Rows(output, explanation) => Ok(ConsoleReply::Rows {
-            table: table(&output.ipc)?,
-            plan: PlanView::new(explanation, &output.stages),
-            elapsed_ms,
-        }),
-        QueryResult::Explain(explanation) => Ok(ConsoleReply::Explain {
-            plan: PlanView::new(explanation, &[]),
-            elapsed_ms,
-        }),
-    });
-    match reply {
-        Ok(reply) => Json(reply).into_response(),
-        Err(e) => {
-            let body = ErrorReply {
-                error: e.to_string(),
-            };
-            (error_status(&e), Json(body)).into_response()
-        }
-    }
+// ---- GET /api/examples ----------------------------------------------------------------------
+
+/// The TPC-H test queries, compiled in, each with what it shows about the engine.
+const EXAMPLES: [(&str, &str); 5] = [
+    (
+        include_str!("../../../queries/q1.sql"),
+        "One table, aggregated into four groups",
+    ),
+    (
+        include_str!("../../../queries/q3.sql"),
+        "Three-way join, top 10 by revenue",
+    ),
+    (
+        include_str!("../../../queries/q5.sql"),
+        "Six-way join across the schema",
+    ),
+    (
+        include_str!("../../../queries/q6.sql"),
+        "One table, filtered down to a single sum",
+    ),
+    (
+        include_str!("../../../queries/q10.sql"),
+        "Four-way join, top 20 customers",
+    ),
+];
+
+/// An example query for the Examples menu.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Example {
+    /// Such as `TPC-H Q1`.
+    pub name: String,
+    /// Such as `Pricing summary report`.
+    pub title: String,
+    pub hint: String,
+    pub sql: String,
 }
 
-/// Reads a query result, an Arrow IPC stream, into text.
-pub fn table(ipc: &[u8]) -> Result<Table> {
-    let unreadable = |e: arrow::error::ArrowError| CoordinatorError::Result(e.to_string());
-    let reader = StreamReader::try_new(Cursor::new(ipc), None).map_err(unreadable)?;
-    let schema = reader.schema();
-    let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
-    let types = schema
-        .fields()
-        .iter()
-        .map(|f| match common::DataType::from_arrow(f.data_type()) {
-            Ok(data_type) => data_type.to_string(),
-            Err(_) => f.data_type().to_string(),
-        })
-        .collect();
-    let mut rows = Vec::new();
-    let mut row_count = 0;
-    for batch in reader {
-        let batch = batch.map_err(unreadable)?;
-        row_count += batch.num_rows();
-        let room = MAX_ROWS - rows.len();
-        if room > 0 {
-            let shown = batch.slice(0, room.min(batch.num_rows()));
-            rows.extend(format_rows(&shown).map_err(unreadable)?);
-        }
-    }
-    Ok(Table {
-        columns,
-        types,
-        rows,
-        row_count,
-    })
+pub async fn examples() -> Json<Vec<Example>> {
+    Json(
+        EXAMPLES
+            .iter()
+            .map(|(sql, hint)| example(sql, hint))
+            .collect(),
+    )
 }
 
-fn format_rows(batch: &RecordBatch) -> Result<Vec<Vec<Option<String>>>, arrow::error::ArrowError> {
-    let options = FormatOptions::default();
-    let formatters = batch
-        .columns()
-        .iter()
-        .map(|column| ArrayFormatter::try_new(column.as_ref(), &options))
-        .collect::<Result<Vec<_>, _>>()?;
-    let rows = (0..batch.num_rows())
-        .map(|row| {
-            batch
-                .columns()
-                .iter()
-                .zip(&formatters)
-                .map(|(column, formatter)| {
-                    (!column.is_null(row)).then(|| formatter.value(row).to_string())
-                })
-                .collect()
-        })
-        .collect();
-    Ok(rows)
+/// Takes the name and title from the query's first line, `-- TPC-H Q1: pricing summary
+/// report`. A note in brackets at the end, like `(6-way join)`, is left to the hint.
+fn example(sql: &str, hint: &str) -> Example {
+    let first = sql.lines().next().unwrap_or("");
+    let heading = first.strip_prefix("--").unwrap_or(first).trim();
+    let (name, title) = heading.split_once(':').unwrap_or((heading, ""));
+    let title = match title.trim().split_once(" (") {
+        Some((title, note)) if note.ends_with(')') => title,
+        _ => title.trim(),
+    };
+    let mut letters = title.chars();
+    let title = match letters.next() {
+        Some(c) => c.to_uppercase().chain(letters).collect(),
+        None => String::new(),
+    };
+    Example {
+        name: name.trim().to_string(),
+        title,
+        hint: hint.to_string(),
+        sql: sql.trim_end().to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -449,6 +542,22 @@ mod tests {
         assert_eq!(table.rows.len(), MAX_ROWS);
         assert_eq!(table.row_count, 1400);
         assert_eq!(table.rows[MAX_ROWS - 1][0].as_deref(), Some("999"));
+    }
+
+    #[test]
+    fn examples_are_named_from_their_first_line() {
+        let q1 = example("-- TPC-H Q1: pricing summary report\nSELECT 1;\n", "hint");
+        assert_eq!(q1.name, "TPC-H Q1");
+        assert_eq!(q1.title, "Pricing summary report");
+        assert_eq!(q1.sql, "-- TPC-H Q1: pricing summary report\nSELECT 1;");
+        let q5 = example("-- TPC-H Q5: local supplier volume (6-way join)\n", "hint");
+        assert_eq!(q5.title, "Local supplier volume");
+        // Every query in queries/ has such a line.
+        for (sql, hint) in EXAMPLES {
+            let shown = example(sql, hint);
+            assert!(shown.name.starts_with("TPC-H Q"), "{}", shown.name);
+            assert!(!shown.title.is_empty(), "{}", shown.name);
+        }
     }
 
     #[test]

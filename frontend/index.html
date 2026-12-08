@@ -61,6 +61,14 @@ ORDER BY suppliers DESC</textarea>
                         <span id="run-label">Run</span>
                     </button>
                     <kbd id="shortcut" class="shortcut"></kbd>
+                    <div class="examples">
+                        <button id="examples-button" class="button-secondary" type="button" hidden
+                                aria-haspopup="menu" aria-expanded="false" aria-controls="examples-menu">
+                            Examples
+                            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
+                        </button>
+                        <div id="examples-menu" class="examples-menu" role="menu" aria-label="Example queries" hidden></div>
+                    </div>
                     <span id="status" class="status" role="status" aria-live="polite"></span>
                 </div>
             </section>

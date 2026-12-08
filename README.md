@@ -21,6 +21,7 @@ On the cluster, the cost-based planner also decides where rows move between work
 | `crates/worker` | Worker server: runs tasks and serves their output |
 | `crates/cli` | Command-line client, local or through the coordinator |
 | `crates/bench` | Benchmark runner (see Benchmarks) |
+| `frontend` | Web console (plain HTML, CSS and JavaScript), served by the coordinator |
 | `tests` | TPC-H end-to-end tests and golden results |
 | `queries` | TPC-H test queries |
 | `scripts` | Test data generation and loading |
@@ -115,6 +116,23 @@ into stages, the coordinator falls back to the older hand-written rewrite and lo
 `EXPLAIN` names the planner that made the plan. PostgreSQL scans are treated like any other
 single-partition scan, with no separate convention converter.
 
+### Web console
+
+The coordinator also serves a web console at <http://127.0.0.1:7000/>. It has a SQL editor
+with a table browser and an Examples menu of the TPC-H queries, and shows each query's
+result together with its plan:
+
+- **Rows**: the result as a table (the first 1000 rows).
+- **Optimizer**: the logical plan from the SQL, the rewrite rules that fired in each
+  phase, and the rewritten plan, with the operators the rules changed marked.
+- **Stages**: the distributed plan as one box of operators per stage, with which worker
+  ran each task and how many rows it produced.
+- **Text**: the plan as `EXPLAIN` prints it.
+
+The page is compiled into the coordinator binary, so it needs no build step or separate
+server. It talks to the coordinator's JSON API (`POST /api/query`, `GET /api/tables`,
+`GET /api/examples`).
+
 ### Worker failures
 
 Before each query the coordinator probes every worker's `/health`. If a worker dies
@@ -131,7 +149,7 @@ query fails only if no worker is left, or after 5 recoveries.
 ```sh
 scripts/gen_tpch.sh 0.01
 docker compose up -d --build --wait
-cargo cli --coordinator http://127.0.0.1:7000 -f queries/q3.sql
+cargo cli --coordinator http://127.0.0.1:7000 -f queries/q3.sql   # or open http://127.0.0.1:7000/
 docker kill mini-calcite-worker-2     # even mid-query; queries keep returning the same rows
 docker compose down
 ```

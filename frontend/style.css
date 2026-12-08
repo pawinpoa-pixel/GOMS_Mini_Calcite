@@ -328,7 +328,6 @@ body {
 /* The SQL editor: a text box with a toolbar underneath. */
 .editor-card {
     margin-top: 24px;
-    overflow: hidden;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 10px;
@@ -362,6 +361,7 @@ body {
     padding: 10px 12px;
     background: var(--surface-alt);
     border-top: 1px solid var(--border);
+    border-radius: 0 0 9px 9px;
 }
 
 .button-primary {
@@ -393,6 +393,94 @@ body {
     cursor: progress;
 }
 
+/* The Examples button and the menu that opens under it, over the results. */
+.examples {
+    position: relative;
+}
+
+.button-secondary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 14px;
+    cursor: pointer;
+}
+
+.button-secondary[hidden] {
+    display: none;
+}
+
+.button-secondary:hover,
+.button-secondary[aria-expanded="true"] {
+    border-color: var(--accent);
+}
+
+.button-secondary svg {
+    width: 12px;
+    height: 12px;
+    color: var(--muted);
+}
+
+.examples-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    z-index: 20;
+    width: min(330px, 80vw);
+    padding: 6px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    box-shadow: 0 10px 28px rgb(0 0 0 / 0.14);
+}
+
+.example-item {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 1px 8px;
+    align-items: baseline;
+    width: 100%;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.example-item:hover,
+.example-item:focus-visible {
+    background: var(--accent-soft);
+    outline: none;
+}
+
+.example-name {
+    color: var(--accent);
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.example-title {
+    font-size: 13.5px;
+    font-weight: 600;
+}
+
+.example-hint {
+    grid-column: 1 / -1;
+    color: var(--muted);
+    font-size: 12.5px;
+}
+
 .shortcut {
     padding: 1px 6px;
     border: 1px solid var(--border);
@@ -419,7 +507,7 @@ body {
     color: var(--error);
 }
 
-/* The results: a table of rows, an EXPLAIN plan, or an error. */
+/* The results: a table of rows, a plan, or an error. */
 .results-card {
     margin-top: 20px;
     overflow: hidden;
@@ -549,7 +637,7 @@ body {
     line-height: 1.55;
 }
 
-/* Tree / Text buttons for a plan, at the right of the results header. */
+/* The Rows / Optimizer / Stages / Text buttons, at the right of the results header. */
 .view-switch {
     display: flex;
     margin-left: auto;
@@ -629,92 +717,9 @@ body {
     white-space: nowrap;
 }
 
-/* The optimizer view, top to bottom: parsed plan, the rules that fired, rewritten plan. */
-.optimizer-flow {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    width: max-content;
-    min-width: 100%;
-    padding: 16px;
-}
-
-.logical-box .plan-stage-label {
+.plan-stage-label strong {
     color: var(--text);
     font-weight: 600;
-}
-
-.rule-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 28px;
-    padding: 10px 14px 4px;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    background: var(--surface);
-}
-
-.rule-list h3 {
-    width: 100%;
-    margin: 0 0 4px;
-    font-size: 12px;
-    font-weight: 600;
-}
-
-.rule-none {
-    margin: 0 0 10px;
-    color: var(--muted);
-    font-size: 12.5px;
-}
-
-.rule-phase {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-    max-width: 420px;
-    margin-bottom: 10px;
-}
-
-.rule-phase-name {
-    width: 100%;
-    color: var(--muted);
-    font-size: 11.5px;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-}
-
-.rule-chip {
-    display: inline-flex;
-    gap: 5px;
-    padding: 2px 8px;
-    border-radius: 6px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-family: var(--mono);
-    font-size: 11.5px;
-}
-
-.rule-count {
-    color: var(--muted);
-}
-
-/* An operator the rewrite rules added or changed. */
-.plan-node.is-changed {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px var(--accent-soft);
-}
-
-.plan-node-tag {
-    align-self: flex-start;
-    margin-bottom: 2px;
-    padding: 0 5px;
-    border-radius: 4px;
-    background: var(--accent);
-    color: var(--on-accent);
-    font-size: 10px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
 }
 
 /* Where a stage's tasks ran: one chip per task. */
@@ -753,11 +758,7 @@ body {
     font-family: var(--mono);
 }
 
-.plan-stage-label strong {
-    color: var(--text);
-    font-weight: 600;
-}
-
+/* A tree of operators, drawn top down with its root at the top. */
 .plan-root,
 .plan-children {
     display: flex;
@@ -837,6 +838,7 @@ body {
     border-top-left-radius: 6px;
 }
 
+/* An operator: its name in its kind's color, then its arguments. */
 .plan-node {
     display: flex;
     flex-direction: column;
@@ -885,6 +887,94 @@ body {
     box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
+/* An operator the rewrite rules added or changed. */
+.plan-node.is-changed {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.plan-node-tag {
+    align-self: flex-start;
+    margin-bottom: 2px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+/* The optimizer view, top to bottom: parsed plan, the rules that fired, rewritten plan. */
+.optimizer-flow {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    width: max-content;
+    min-width: 100%;
+    padding: 16px;
+}
+
+.logical-box .plan-stage-label {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.rule-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 28px;
+    padding: 10px 14px 4px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+}
+
+.rule-list h3 {
+    width: 100%;
+    margin: 0 0 4px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.rule-none {
+    margin: 0 0 10px;
+    color: var(--muted);
+    font-size: 12.5px;
+}
+
+.rule-phase {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    max-width: 420px;
+    margin-bottom: 10px;
+}
+
+.rule-phase-name {
+    width: 100%;
+    color: var(--muted);
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.rule-chip {
+    display: inline-flex;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-family: var(--mono);
+    font-size: 11.5px;
+}
+
+.rule-count {
+    color: var(--muted);
+}
+
 /* Below tablet width the tables list moves under the console and stops following the scroll. */
 @media (max-width: 900px) {
     .page {
@@ -899,7 +989,7 @@ body {
 }
 
 /* On narrow screens (phones) hide the header tag, which would crowd the bar, and the
-   keyboard shortcut hint. */
+   keyboard shortcut hint, and let the Examples menu use the toolbar's width. */
 @media (max-width: 640px) {
     .app-header {
         padding: 0 16px;
@@ -915,5 +1005,21 @@ body {
 
     .shortcut {
         display: none;
+    }
+
+    /* The Examples menu spans the toolbar instead of hanging off the button. */
+    .editor-toolbar {
+        position: relative;
+    }
+
+    .examples {
+        position: static;
+    }
+
+    .examples-menu {
+        top: calc(100% - 4px);
+        right: 8px;
+        left: 8px;
+        width: auto;
     }
 }

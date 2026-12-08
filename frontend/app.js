@@ -11,12 +11,21 @@ const resultViews = document.getElementById("result-views");
 const schemaList = document.getElementById("schema-list");
 const schemaNote = document.getElementById("schema-note");
 const schemaFilter = document.getElementById("schema-filter");
+const examplesButton = document.getElementById("examples-button");
+const examplesMenu = document.getElementById("examples-menu");
 
 const isMac = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform);
 document.getElementById("shortcut").textContent = isMac ? "⌘ Enter" : "Ctrl Enter";
 
 // Columns of these SQL types are numbers, aligned to the right.
 const NUMERIC_TYPES = new Set(["BIGINT", "DOUBLE"]);
+
+// A successful answer can be shown in several views. The one picked last for each kind of
+// answer is kept for the next answer of that kind.
+const VIEWS = { rows: ["rows", "optimizer", "stages", "text"], explain: ["optimizer", "stages", "text"] };
+const VIEW_LABELS = { rows: "Rows", optimizer: "Optimizer", stages: "Stages", text: "Text" };
+const chosenView = { rows: "rows", explain: "stages" };
+let shown = null; // The answer on screen, or null for a message.
 
 function plural(n, word) {
     return `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
@@ -50,8 +59,22 @@ function showMessage(text, className = "results-message") {
     results.replaceChildren(element("p", className, text));
 }
 
+// DOUBLE results carry float noise such as 127132372.65120004, so they are shown rounded:
+// 1 to 4 decimals, or 4 significant digits below 1. The tooltip has the exact value.
+const roundedLarge = new Intl.NumberFormat("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 4, useGrouping: false });
+const roundedSmall = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 4, useGrouping: false });
+
+function roundDouble(text) {
+    const n = Number(text);
+    if (!Number.isFinite(n)) {
+        return text;
+    }
+    return (Math.abs(n) >= 1 || n === 0 ? roundedLarge : roundedSmall).format(n);
+}
+
 function showTable(reply) {
     const numeric = reply.types.map((type) => NUMERIC_TYPES.has(type));
+    const double = reply.types.map((type) => type === "DOUBLE");
     const table = element("table", "results-table");
 
     const headRow = element("tr");
@@ -73,6 +96,11 @@ function showTable(reply) {
             const td = element("td", numeric[i] ? "num" : "");
             if (value === null) {
                 td.append(element("span", "null", "NULL"));
+            } else if (double[i]) {
+                td.textContent = roundDouble(value);
+                if (td.textContent !== value) {
+                    td.title = value;
+                }
             } else {
                 td.textContent = value;
             }
@@ -291,13 +319,6 @@ function optimizerView(plan) {
     return view;
 }
 
-// A successful answer can be shown in several views. The one picked last for each kind of
-// answer is kept for the next answer of that kind.
-const VIEWS = { rows: ["rows", "optimizer", "stages", "text"], explain: ["optimizer", "stages", "text"] };
-const VIEW_LABELS = { rows: "Rows", optimizer: "Optimizer", stages: "Stages", text: "Text" };
-const chosenView = { rows: "rows", explain: "stages" };
-let shown = null;
-
 function renderView() {
     const view = chosenView[shown.kind];
     for (const button of resultViews.children) {
@@ -409,6 +430,9 @@ function tableEntry(table) {
     preview.title = `Run SELECT * FROM ${table.name} LIMIT 100`;
     preview.addEventListener("click", (event) => {
         event.preventDefault(); // Keep the table open or closed as it was.
+        if (runButton.disabled) {
+            return; // A query is running; keep the editor as it is.
+        }
         writeToEditor(`SELECT *\nFROM ${table.name}\nLIMIT 100`, true);
         runQuery();
     });
@@ -474,10 +498,82 @@ async function loadTables() {
             return;
         }
         schemaList.replaceChildren(...tables.map(tableEntry));
+        filterTables(); // In case a filter was typed while the tables loaded.
     } catch (error) {
         schemaList.replaceChildren(element("li", "schema-message is-error", `Cannot load the tables: ${error.message}`));
     }
 }
+
+// The Examples menu: the TPC-H test queries. Picking one puts it in the editor and runs it.
+function setExamplesOpen(open) {
+    examplesMenu.hidden = !open;
+    examplesButton.setAttribute("aria-expanded", String(open));
+    if (open) {
+        examplesMenu.querySelector("button")?.focus();
+    }
+}
+
+function exampleItem(example) {
+    const item = element("button", "example-item");
+    item.type = "button";
+    item.setAttribute("role", "menuitem");
+    item.append(
+        element("span", "example-name", example.name),
+        element("span", "example-title", example.title),
+        element("span", "example-hint", example.hint),
+    );
+    item.addEventListener("click", () => {
+        setExamplesOpen(false);
+        if (runButton.disabled) {
+            return; // A query is running; keep the editor as it is.
+        }
+        writeToEditor(example.sql, true);
+        runQuery();
+    });
+    return item;
+}
+
+async function loadExamples() {
+    try {
+        const response = await fetch("/api/examples");
+        if (!response.ok) {
+            return; // The menu stays hidden; the console works without it.
+        }
+        const examples = await response.json();
+        examplesMenu.replaceChildren(...examples.map(exampleItem));
+        examplesButton.hidden = examples.length === 0;
+    } catch {
+        // As above.
+    }
+}
+
+examplesButton.addEventListener("click", () => setExamplesOpen(examplesMenu.hidden));
+
+// Arrow keys move between the examples; Escape closes the menu.
+examplesMenu.addEventListener("keydown", (event) => {
+    const items = [...examplesMenu.children];
+    const at = items.indexOf(document.activeElement);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        items[(at + step + items.length) % items.length].focus();
+    } else if (event.key === "Escape") {
+        setExamplesOpen(false);
+        examplesButton.focus();
+    }
+});
+
+// A click anywhere else, or moving focus out of the menu, closes it.
+document.addEventListener("click", (event) => {
+    if (!examplesMenu.hidden && !event.target.closest(".examples")) {
+        setExamplesOpen(false);
+    }
+});
+examplesMenu.addEventListener("focusout", (event) => {
+    if (!event.relatedTarget?.closest(".examples")) {
+        setExamplesOpen(false);
+    }
+});
 
 runButton.addEventListener("click", runQuery);
 schemaFilter.addEventListener("input", filterTables);
@@ -490,3 +586,4 @@ editor.addEventListener("keydown", (event) => {
 });
 
 loadTables();
+loadExamples();
