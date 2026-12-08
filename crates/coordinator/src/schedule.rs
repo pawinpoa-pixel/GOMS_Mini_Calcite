@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use adapters::Catalog;
 use common::task::{HashPartitioning, StageOutput, TaskRequest, TaskResponse, output_path};
-use common::{Distribution, PhysicalPlan};
+use common::{Distribution, LogicalPlan, PhysicalPlan};
+use optimizer::Optimized;
 use sql::{PlannedStatement, plan_sql};
 use tokio::task::JoinSet;
 
@@ -67,9 +68,14 @@ pub enum QueryResult {
     Explain(Explanation),
 }
 
-/// The answer to `EXPLAIN`: the distributed plan, and the stages it is cut into.
+/// How a query is planned: the logical plan before and after the rewrite rules, the
+/// distributed plan, and the stages it is cut into.
 #[derive(Debug)]
 pub struct Explanation {
+    /// The logical plan straight from the SQL.
+    pub logical: LogicalPlan,
+    /// The logical plan after the rewrite rules, and the rules that fired.
+    pub optimized: Optimized,
     /// Which planner made the plan, and why, if it was the fallback.
     pub planner: String,
     /// The stages in the order they run; the last is the root.
@@ -162,7 +168,7 @@ impl Coordinator {
         if let PlanSource::Fallback(reason) = &source {
             eprintln!("Volcano plan not used ({reason}); running the hand-written plan instead");
         }
-        let explanation = self.explain(&plan, &source)?;
+        let explanation = self.explain(statement.plan().clone(), optimized, &plan, &source)?;
         match statement {
             PlannedStatement::Explain(_) => Ok(QueryResult::Explain(explanation)),
             PlannedStatement::Query(_) => {
@@ -197,7 +203,13 @@ impl Coordinator {
         }
     }
 
-    fn explain(&self, plan: &PhysicalPlan, source: &PlanSource) -> Result<Explanation> {
+    fn explain(
+        &self,
+        logical: LogicalPlan,
+        optimized: Optimized,
+        plan: &PhysicalPlan,
+        source: &PlanSource,
+    ) -> Result<Explanation> {
         let planner = match source {
             PlanSource::Volcano => "Volcano (Exchanges placed by cost)".to_string(),
             PlanSource::Fallback(reason) => {
@@ -232,6 +244,8 @@ impl Coordinator {
             });
         }
         Ok(Explanation {
+            logical,
+            optimized,
             planner: format!("Planner: {planner}"),
             stages,
             text,

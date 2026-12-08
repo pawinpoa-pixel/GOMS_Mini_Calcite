@@ -95,8 +95,8 @@ function showTable(reply) {
 // Operators get a color by what they do.
 function operatorKind(name) {
     if (name === "Scan") return "scan";
-    if (name === "HashJoin") return "join";
-    if (name === "HashAggregate") return "aggregate";
+    if (name === "HashJoin" || name === "Join") return "join";
+    if (name === "HashAggregate" || name === "Aggregate") return "aggregate";
     if (["Sort", "TopN", "Limit"].includes(name)) return "order";
     return "other";
 }
@@ -219,11 +219,83 @@ function planTree(plan) {
     return view;
 }
 
+// The text of a node, to tell whether the rewrite rules changed it.
+function nodeKey(node) {
+    return `${node.name}(${node.details.join(", ")})`;
+}
+
+function nodeKeys(node, keys = new Set()) {
+    keys.add(nodeKey(node));
+    node.children.forEach((child) => nodeKeys(child, keys));
+    return keys;
+}
+
+// A logical plan as a tree. Operators whose text is not in `before` are marked as changed.
+function logicalItem(node, before) {
+    const item = element("li");
+    const card = planNodeCard(node.name, node.details, operatorKind(node.name));
+    if (before && !before.has(nodeKey(node))) {
+        card.classList.add("is-changed");
+        card.prepend(element("span", "plan-node-tag", "changed"));
+    }
+    item.append(card);
+    if (node.children.length > 0) {
+        item.append(childList(...node.children.map((child) => logicalItem(child, before))));
+    }
+    return item;
+}
+
+function logicalBox(title, node, before) {
+    const box = element("section", "plan-stage logical-box");
+    const head = element("div", "plan-stage-head");
+    head.append(element("strong", "plan-stage-label", title));
+    const tree = element("ul", "plan-root");
+    tree.append(logicalItem(node, before));
+    box.append(head, tree);
+    return box;
+}
+
+function ruleList(phases) {
+    const list = element("section", "rule-list");
+    list.append(element("h3", "", "Rules fired"));
+    if (phases.length === 0) {
+        list.append(element("p", "rule-none", "No rule changed the plan."));
+    }
+    for (const phase of phases) {
+        const block = element("div", "rule-phase");
+        block.append(element("span", "rule-phase-name", phase.phase));
+        for (const rule of phase.rules) {
+            const chip = element("span", "rule-chip", rule.rule);
+            chip.append(element("span", "rule-count", `×${rule.count}`));
+            block.append(chip);
+        }
+        list.append(block);
+    }
+    return list;
+}
+
+// The logical plan from the SQL, the rules that rewrote it, and the result.
+function optimizerView(plan) {
+    const view = element("div", "plan-view");
+    view.append(element("p", "plan-caption",
+        "Like Calcite's HepPlanner, the optimizer rewrites the logical plan with rules, one phase " +
+        "at a time, until no rule applies. Operators the rules added or changed are highlighted. " +
+        "The rewritten plan then goes to the Volcano planner, which makes the stages."));
+    const flow = element("div", "optimizer-flow");
+    flow.append(
+        logicalBox("Parsed plan", plan.logical),
+        ruleList(plan.rules),
+        logicalBox("Rewritten plan", plan.optimized, nodeKeys(plan.logical)),
+    );
+    view.append(flow);
+    return view;
+}
+
 // A successful answer can be shown in several views. The one picked last for each kind of
 // answer is kept for the next answer of that kind.
-const VIEWS = { rows: ["rows", "plan", "text"], explain: ["plan", "text"] };
-const VIEW_LABELS = { rows: "Rows", plan: "Plan", text: "Text" };
-const chosenView = { rows: "rows", explain: "plan" };
+const VIEWS = { rows: ["rows", "optimizer", "stages", "text"], explain: ["optimizer", "stages", "text"] };
+const VIEW_LABELS = { rows: "Rows", optimizer: "Optimizer", stages: "Stages", text: "Text" };
+const chosenView = { rows: "rows", explain: "stages" };
 let shown = null;
 
 function renderView() {
@@ -234,7 +306,11 @@ function renderView() {
     const stages = plural(shown.plan.stages.length, "stage");
     if (view === "rows") {
         showTable(shown);
-    } else if (view === "plan") {
+    } else if (view === "optimizer") {
+        results.replaceChildren(optimizerView(shown.plan));
+        const firings = shown.plan.rules.flatMap((phase) => phase.rules).reduce((sum, rule) => sum + rule.count, 0);
+        resultsNote.textContent = `Logical plan rewrite · ${plural(firings, "rule firing")}`;
+    } else if (view === "stages") {
         results.replaceChildren(planTree(shown.plan));
         if (shown.kind === "rows") {
             const tasks = shown.plan.stages.reduce((sum, stage) => sum + (stage.ran ?? []).length, 0);
@@ -246,6 +322,9 @@ function renderView() {
         results.replaceChildren(element("pre", "plan-text", shown.plan.text));
         resultsNote.textContent = `Plan as text · ${stages}`;
     }
+    // Trees are centered, so a tree wider than the box starts scrolled to its middle.
+    results.scrollTop = 0;
+    results.scrollLeft = view === "rows" || view === "text" ? 0 : (results.scrollWidth - results.clientWidth) / 2;
 }
 
 function showReply(reply) {

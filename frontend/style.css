@@ -629,6 +629,94 @@ body {
     white-space: nowrap;
 }
 
+/* The optimizer view, top to bottom: parsed plan, the rules that fired, rewritten plan. */
+.optimizer-flow {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    width: max-content;
+    min-width: 100%;
+    padding: 16px;
+}
+
+.logical-box .plan-stage-label {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.rule-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 28px;
+    padding: 10px 14px 4px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+}
+
+.rule-list h3 {
+    width: 100%;
+    margin: 0 0 4px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.rule-none {
+    margin: 0 0 10px;
+    color: var(--muted);
+    font-size: 12.5px;
+}
+
+.rule-phase {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    max-width: 420px;
+    margin-bottom: 10px;
+}
+
+.rule-phase-name {
+    width: 100%;
+    color: var(--muted);
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.rule-chip {
+    display: inline-flex;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-family: var(--mono);
+    font-size: 11.5px;
+}
+
+.rule-count {
+    color: var(--muted);
+}
+
+/* An operator the rewrite rules added or changed. */
+.plan-node.is-changed {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.plan-node-tag {
+    align-self: flex-start;
+    margin-bottom: 2px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
 /* Where a stage's tasks ran: one chip per task. */
 .plan-stage-tasks {
     display: flex;
@@ -752,7 +840,7 @@ body {
 .plan-node {
     display: flex;
     flex-direction: column;
-    max-width: 250px;
+    max-width: 210px;
     padding: 6px 10px 7px;
     border: 1px solid var(--border);
     border-top: 3px solid var(--op-color);

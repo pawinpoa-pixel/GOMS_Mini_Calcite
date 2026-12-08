@@ -2,8 +2,9 @@
 //!
 //! `POST /api/query` with `{"sql": "..."}` runs the query like `POST /query`, but answers
 //! with JSON a browser can read directly: the column names and SQL types and the rows,
-//! every value as text (`null` for NULL), and the plan: its stages as trees of operators,
-//! with the tasks each stage ran, and the plan as text. `EXPLAIN` answers with the plan
+//! every value as text (`null` for NULL), and the plan: the logical plan before and after
+//! the rewrite rules with the rules that fired, the stages of the distributed plan as trees
+//! of operators with the tasks each stage ran, and the plan as text. `EXPLAIN` answers with the plan
 //! alone. Both say how long the query took. At most [`MAX_ROWS`] rows are sent;
 //! `row_count` is the full count. A failed query answers with an error status and
 //! `{"error": "..."}`.
@@ -21,7 +22,8 @@ use arrow::record_batch::RecordBatch;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use axum::extract::{Json, State};
 use axum::response::{IntoResponse, Response};
-use common::PhysicalPlan;
+use common::{LogicalPlan, PhysicalPlan};
+use optimizer::hep::Firing;
 use serde::Serialize;
 
 use adapters::Catalog;
@@ -48,10 +50,16 @@ pub enum ConsoleReply {
     },
 }
 
-/// A distributed plan, for drawing.
+/// How a query is planned, for drawing.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct PlanView {
-    /// Which planner made the plan.
+    /// The logical plan straight from the SQL.
+    pub logical: PlanNode,
+    /// The rewrite rules that fired, phase by phase.
+    pub rules: Vec<RulePhase>,
+    /// The logical plan after the rewrite rules.
+    pub optimized: PlanNode,
+    /// Which planner made the distributed plan.
     pub planner: String,
     /// The stages in the order they run; the last is the root.
     pub stages: Vec<StageView>,
@@ -87,11 +95,50 @@ impl PlanView {
             })
             .collect();
         PlanView {
+            logical: logical_node(&explanation.logical),
+            rules: rule_phases(&explanation.optimized.fired),
+            optimized: logical_node(&explanation.optimized.plan),
             planner: explanation.planner,
             stages,
             text: explanation.text,
         }
     }
+}
+
+/// The rules that fired in one run of a rewrite phase, in order of first firing.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct RulePhase {
+    pub phase: String,
+    pub rules: Vec<RuleCount>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct RuleCount {
+    pub rule: String,
+    /// How many times the rule rewrote the plan in this phase.
+    pub count: usize,
+}
+
+/// Groups rule firings by phase, counting each rule's firings.
+fn rule_phases(fired: &[Firing]) -> Vec<RulePhase> {
+    let mut phases: Vec<RulePhase> = Vec::new();
+    for firing in fired {
+        if phases.last().is_none_or(|last| last.phase != firing.phase) {
+            phases.push(RulePhase {
+                phase: firing.phase.to_string(),
+                rules: Vec::new(),
+            });
+        }
+        let rules = &mut phases.last_mut().expect("just pushed").rules;
+        match rules.iter_mut().find(|r| r.rule == firing.rule) {
+            Some(count) => count.count += 1,
+            None => rules.push(RuleCount {
+                rule: firing.rule.to_string(),
+                count: 1,
+            }),
+        }
+    }
+    phases
 }
 
 /// One task of a stage that ran.
@@ -144,21 +191,32 @@ impl From<ExplainedStage> for StageView {
     }
 }
 
-/// A plan as a tree of nodes, each split from its EXPLAIN line `Name(arg, arg)`.
+/// A physical plan as a tree of nodes, each split from its EXPLAIN line `Name(arg, arg)`.
 pub fn plan_node(plan: &PhysicalPlan) -> PlanNode {
-    let line = plan.describe();
+    let stage = match plan {
+        PhysicalPlan::StageInput { stage, .. } => Some(*stage),
+        _ => None,
+    };
+    let children = plan.inputs().into_iter().map(plan_node).collect();
+    node(&plan.describe(), stage, children)
+}
+
+/// A logical plan as a tree of nodes, like [`plan_node`].
+pub fn logical_node(plan: &LogicalPlan) -> PlanNode {
+    let children = plan.inputs().into_iter().map(logical_node).collect();
+    node(&plan.describe(), None, children)
+}
+
+fn node(line: &str, stage: Option<usize>, children: Vec<PlanNode>) -> PlanNode {
     let (name, args) = match line.split_once('(') {
         Some((name, rest)) => (name, rest.strip_suffix(')').unwrap_or(rest)),
-        None => (line.as_str(), ""),
+        None => (line, ""),
     };
     PlanNode {
         name: name.to_string(),
         details: split_arguments(args),
-        stage: match plan {
-            PhysicalPlan::StageInput { stage, .. } => Some(*stage),
-            _ => None,
-        },
-        children: plan.inputs().into_iter().map(plan_node).collect(),
+        stage,
+        children,
     }
 }
 
@@ -479,13 +537,53 @@ mod tests {
         }
     }
 
+    /// An explanation of a plan that only scans `t(k)`.
+    fn explanation(stages: Vec<ExplainedStage>) -> Explanation {
+        let schema = common::Schema::new(vec![common::Field::qualified(
+            "t",
+            "k",
+            common::DataType::Int64,
+        )]);
+        let logical = LogicalPlan::scan("t", schema);
+        Explanation {
+            logical: logical.clone(),
+            optimized: optimizer::Optimized {
+                plan: logical,
+                fired: vec![],
+            },
+            planner: "Planner: Volcano".into(),
+            stages,
+            text: "plan".into(),
+        }
+    }
+
+    #[test]
+    fn firings_are_counted_per_phase_run() {
+        let fire = |phase, rule| Firing { phase, rule };
+        let phases = rule_phases(&[
+            fire("push filters", "FilterIntoJoin"),
+            fire("push filters", "FilterIntoJoin"),
+            fire("push filters", "FilterMerge"),
+            fire("prune columns", "ProjectPrune"),
+        ]);
+        assert_eq!(
+            serde_json::to_value(&phases).unwrap(),
+            json!([
+                {
+                    "phase": "push filters",
+                    "rules": [
+                        { "rule": "FilterIntoJoin", "count": 2 },
+                        { "rule": "FilterMerge", "count": 1 }
+                    ]
+                },
+                { "phase": "prune columns", "rules": [{ "rule": "ProjectPrune", "count": 1 }] }
+            ])
+        );
+    }
+
     #[test]
     fn a_run_plan_lists_each_stages_tasks() {
-        let explanation = Explanation {
-            planner: "Planner: Volcano".into(),
-            stages: vec![stage(0), stage(1)],
-            text: String::new(),
-        };
+        let explanation = explanation(vec![stage(0), stage(1)]);
         let runs = [
             StageReport {
                 stage: 0,
@@ -512,20 +610,27 @@ mod tests {
 
     #[test]
     fn replies_are_tagged_by_kind() {
-        let explanation = Explanation {
-            planner: "Planner: Volcano".into(),
-            stages: vec![],
-            text: "plan".into(),
-        };
         let reply = ConsoleReply::Explain {
-            plan: PlanView::new(explanation, &[]),
+            plan: PlanView::new(explanation(vec![]), &[]),
             elapsed_ms: 1.0,
         };
+        let scan = json!({
+            "name": "Scan",
+            "details": ["table=[t]", "columns=[k]"],
+            "children": []
+        });
         assert_eq!(
             serde_json::to_value(&reply).unwrap(),
             json!({
                 "kind": "explain",
-                "plan": { "planner": "Planner: Volcano", "stages": [], "text": "plan" },
+                "plan": {
+                    "logical": scan,
+                    "rules": [],
+                    "optimized": scan,
+                    "planner": "Planner: Volcano",
+                    "stages": [],
+                    "text": "plan"
+                },
                 "elapsed_ms": 1.0
             })
         );
