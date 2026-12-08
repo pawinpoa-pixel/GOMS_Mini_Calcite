@@ -24,6 +24,12 @@
     --worker-3: #ca8a04;
     --worker-4: #7c3aed;
     --worker-5: #dc2626;
+    --code-keyword: #1d4ed8;
+    --code-function: #0e7490;
+    --code-table: #9333ea;
+    --code-string: #15803d;
+    --code-number: #c2410c;
+    --code-comment: #6b7280;
     --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     color-scheme: light dark;
@@ -55,6 +61,12 @@
         --worker-3: #facc15;
         --worker-4: #a78bfa;
         --worker-5: #f87171;
+        --code-keyword: #7aa2ff;
+        --code-function: #22d3ee;
+        --code-table: #c084fc;
+        --code-string: #4ade80;
+        --code-number: #fb923c;
+        --code-comment: #7d8590;
     }
 }
 
@@ -398,7 +410,9 @@ body {
     margin-left: auto;
 }
 
-/* The SQL editor: a text box with a toolbar underneath. */
+/* The SQL editor: line numbers, the text, and a toolbar underneath. The text box's own text
+   is transparent; a colored copy drawn under it, with the same font, size and padding,
+   shows through. Lines do not wrap, so each line number stays beside its line. */
 .editor-card {
     margin-top: 24px;
     background: var(--surface);
@@ -411,7 +425,57 @@ body {
     box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
+/* The text box alone sets the height; the line numbers and the copy only fill it. */
+.editor-area {
+    position: relative;
+    padding-left: 48px;
+}
+
+.editor-lines,
+.editor-highlight,
 .editor {
+    font-family: var(--mono);
+    font-size: 14px;
+    line-height: 22px;
+    tab-size: 4;
+}
+
+.editor-lines {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 48px;
+    padding: 16px 10px 40px 0;
+    overflow: hidden;
+    border-right: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12.5px;
+    text-align: right;
+    white-space: pre;
+    user-select: none;
+    opacity: 0.7;
+}
+
+.editor-code {
+    position: relative;
+}
+
+/* The extra padding at the bottom and right lets the copy scroll as far as the text box,
+   whose scroll bars, where they take space, leave it a little smaller. */
+.editor-highlight {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 16px 40px 40px 18px;
+    overflow: hidden;
+    color: var(--text);
+    white-space: pre;
+    pointer-events: none;
+}
+
+.editor {
+    position: relative;
     display: block;
     width: 100%;
     min-height: 200px;
@@ -420,11 +484,40 @@ body {
     outline: none;
     resize: vertical;
     background: transparent;
-    color: var(--text);
-    font-family: var(--mono);
-    font-size: 14px;
-    line-height: 1.6;
-    tab-size: 4;
+    color: transparent;
+    caret-color: var(--text);
+    white-space: pre;
+    overflow: auto;
+}
+
+.editor::selection {
+    background: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+/* Colors of the parts of a query. Only colors: a bolder font would change the width of the
+   letters and pull the copy out of line with the text box. */
+.code-keyword {
+    color: var(--code-keyword);
+}
+
+.code-function {
+    color: var(--code-function);
+}
+
+.code-table {
+    color: var(--code-table);
+}
+
+.code-string {
+    color: var(--code-string);
+}
+
+.code-number {
+    color: var(--code-number);
+}
+
+.code-comment {
+    color: var(--code-comment);
 }
 
 .editor-toolbar {

@@ -61,12 +61,20 @@
             </section>
 
             <section class="editor-card" aria-label="SQL editor">
-                <textarea id="sql" class="editor" spellcheck="false" autocapitalize="off"
-                          autocomplete="off" aria-label="SQL query">SELECT n_name, count(*) AS suppliers
+                <!-- The text box draws only the caret and selection; the colored copy of its
+                     text sits underneath, and the line numbers to its left. -->
+                <div class="editor-area">
+                    <div id="sql-lines" class="editor-lines" aria-hidden="true"></div>
+                    <div class="editor-code">
+                        <pre id="sql-highlight" class="editor-highlight" aria-hidden="true"></pre>
+                        <textarea id="sql" class="editor" spellcheck="false" autocapitalize="off"
+                                  autocomplete="off" wrap="off" aria-label="SQL query">SELECT n_name, count(*) AS suppliers
 FROM supplier
 JOIN nation ON s_nationkey = n_nationkey
 GROUP BY n_name
 ORDER BY suppliers DESC</textarea>
+                    </div>
+                </div>
                 <div class="editor-toolbar">
                     <button id="run" class="button-primary" type="button">
                         <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.5v9l7.5-4.5z" fill="currentColor"/></svg>

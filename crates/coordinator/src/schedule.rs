@@ -40,7 +40,9 @@ const MAX_RECOVERIES: usize = 5;
 /// How long to wait for a worker to answer `/health`, or to accept a connection.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long a task may run before its worker is treated as hung and given up on.
+/// How long a task may run before its worker is treated as hung and given up on. A task
+/// also gets no longer than the query's time left plus [`PROBE_TIMEOUT`]: a worker stops
+/// its own task at the deadline and answers, so one that is still silent then is hung.
 const TASK_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How long a worker that failed is skipped without probing it again.
@@ -315,7 +317,11 @@ impl Coordinator {
             ))
         };
         let running = self.run_stages(query, plan, deadline);
-        let result = match tokio::time::timeout(self.time_limit, running).await {
+        // Workers stop their tasks at the deadline and say so; the extra time lets them
+        // answer, and lets a task on a hung worker time out first, so that worker is
+        // written off rather than waited on again by the next query.
+        let grace = 2 * PROBE_TIMEOUT;
+        let result = match tokio::time::timeout(self.time_limit + grace, running).await {
             Err(_) => Err(out_of_time()),
             // A worker that stopped its task in time may answer just before the timer above
             // goes off. Its message does not say how long the limit is, so it is replaced.
@@ -615,7 +621,7 @@ impl Coordinator {
             };
             let client = self.client.clone();
             let dead = self.dead.clone();
-            let timeout = self.task_timeout;
+            let timeout = self.task_timeout.min(time_left + PROBE_TIMEOUT);
             let id = stage.id;
             running.spawn(async move {
                 let rows = post_task(&client, &worker, &request, timeout, &dead)

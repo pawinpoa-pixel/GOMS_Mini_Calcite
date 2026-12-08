@@ -119,10 +119,10 @@ single-partition scan, with no separate convention converter.
 ### Web console
 
 The coordinator also serves a web console at <http://127.0.0.1:7000/>. It has a SQL editor
-with a table browser, an Examples menu of the TPC-H queries, and a Cluster card that shows
-each worker's health live (kill a worker and it turns red while queries keep working). A
-History card lists the queries run from your browser (kept in its local storage), to open or
-run again. It shows each query's result together with its plan:
+with line numbers and syntax colors, a table browser, an Examples menu of the TPC-H queries,
+and a Cluster card that shows each worker's health live (kill a worker and it turns red while
+queries keep working). A History card lists the queries run from your browser (kept in its
+local storage), to open or run again. Each query's result is shown together with its plan:
 
 - **Rows**: the result as a table (the first 1000 rows).
 - **Optimizer**: the logical plan from the SQL, the rewrite rules that fired in each
@@ -171,8 +171,8 @@ docker compose down
 ```
 
 The first image build compiles the workspace in release mode and takes several minutes.
-A worker that is dead or whose task runs past the task timeout (5 minutes) is skipped for
-10 seconds before the coordinator probes it again.
+A worker that is dead, or still silent 2 seconds after its query's time limit, is skipped
+for 10 seconds before the coordinator probes it again.
 
 The coordinator (port 7000) and PostgreSQL (port 5433) are published on `127.0.0.1` only.
 On macOS the AirPlay Receiver also listens on port 7000, so while no coordinator is running,

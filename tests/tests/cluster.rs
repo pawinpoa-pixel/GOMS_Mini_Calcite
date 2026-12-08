@@ -412,6 +412,25 @@ async fn a_hung_worker_is_given_up_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_hung_worker_is_written_off_within_the_time_limit() {
+    let sql = "SELECT region, sum(price) AS total FROM sales GROUP BY region";
+    let cluster = Cluster::start_failing(sales(), Some((1, Failure::Hangs))).await;
+    // The default task timeout is minutes; the query's time limit cuts it short.
+    let coordinator = Coordinator::new(sales(), cluster.urls.clone())
+        .with_limits(4, std::time::Duration::from_secs(1));
+    // Worker 1 finishes its first task, then hangs on its next one, in this same query.
+    let error = coordinator.query(sql).await.unwrap_err();
+    assert!(error.to_string().contains("time limit"), "{error}");
+    // The hung worker was written off, so the next query runs without it.
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        coordinator.query(sql).await,
+        Ok(QueryResult::Rows(..))
+    ));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn avg_runs_as_partial_sum_and_count() {
     let cluster = Cluster::start(sales()).await;
     let sql = "SELECT region, avg(price) AS mean FROM sales GROUP BY region ORDER BY region";

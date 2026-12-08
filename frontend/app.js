@@ -1,7 +1,10 @@
-// The query console: sends the SQL in the editor to the coordinator and shows the result,
-// lists the tables it can query, and keeps a history of the queries run from this browser.
+// The query console: an editor with syntax colors that sends its SQL to the coordinator and
+// shows the result and plan, the tables it can query, the workers' health, example queries,
+// and a history of the queries run from this browser.
 
 const editor = document.getElementById("sql");
+const editorHighlight = document.getElementById("sql-highlight");
+const editorLines = document.getElementById("sql-lines");
 const runButton = document.getElementById("run");
 const runLabel = document.getElementById("run-label");
 const statusLine = document.getElementById("status");
@@ -431,8 +434,76 @@ function writeToEditor(text, replaceAll = false) {
     }
     if (!document.execCommand("insertText", false, text)) {
         editor.setRangeText(text, editor.selectionStart, editor.selectionEnd, "end");
+        renderEditor(); // setRangeText fires no input event.
     }
 }
+
+// Replaces the query with `sql` and runs it, unless a query is already running: then the
+// editor is left as it is.
+function runText(sql) {
+    if (runButton.disabled) {
+        return;
+    }
+    writeToEditor(sql, true);
+    runQuery();
+}
+
+// The editor's colors. The text is cut into tokens: comments, strings, numbers, words, and
+// everything else. Words are colored as keywords, functions (a word before "("), or the
+// names of tables from the Tables card.
+const KEYWORDS = new Set(`
+    select from where join inner left right full outer cross on and or not as group by order
+    asc desc limit offset explain between is null true false date interval cast in like case
+    when then else end having distinct union all exists with
+`.trim().split(/\s+/));
+const TOKEN = /(--[^\n]*)|('(?:[^']|'')*'?)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][A-Za-z0-9_$]*)(?=(\s*\()?)/g;
+let tableNames = new Set();
+
+function highlight(sql) {
+    const parts = [];
+    let at = 0;
+    for (const match of sql.matchAll(TOKEN)) {
+        const [text, comment, string, number, word, call] = match;
+        let kind = null;
+        if (comment) kind = "comment";
+        else if (string) kind = "string";
+        else if (number) kind = "number";
+        else if (KEYWORDS.has(word.toLowerCase())) kind = "keyword";
+        else if (call) kind = "function";
+        else if (tableNames.has(word.toLowerCase())) kind = "table";
+        if (kind) {
+            parts.push(sql.slice(at, match.index), element("span", `code-${kind}`, text));
+            at = match.index + text.length;
+        }
+    }
+    parts.push(sql.slice(at));
+    return parts;
+}
+
+let lineCount = 0;
+
+// Redraws the colored copy and the line numbers from the text box.
+function renderEditor() {
+    const sql = editor.value;
+    // A final empty line still needs its height in the copy.
+    editorHighlight.replaceChildren(...highlight(sql.endsWith("\n") ? `${sql} ` : sql));
+    const lines = sql.split("\n").length;
+    if (lines !== lineCount) {
+        lineCount = lines;
+        editorLines.textContent = Array.from({ length: lines }, (_, i) => i + 1).join("\n");
+    }
+    followEditorScroll();
+}
+
+// The copy and the line numbers scroll with the text box.
+function followEditorScroll() {
+    editorHighlight.scrollTop = editor.scrollTop;
+    editorHighlight.scrollLeft = editor.scrollLeft;
+    editorLines.scrollTop = editor.scrollTop;
+}
+
+editor.addEventListener("input", renderEditor);
+editor.addEventListener("scroll", followEditorScroll);
 
 const compactNumber = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 
@@ -446,11 +517,7 @@ function tableEntry(table) {
     preview.title = `Run SELECT * FROM ${table.name} LIMIT 100`;
     preview.addEventListener("click", (event) => {
         event.preventDefault(); // Keep the table open or closed as it was.
-        if (runButton.disabled) {
-            return; // A query is running; keep the editor as it is.
-        }
-        writeToEditor(`SELECT *\nFROM ${table.name}\nLIMIT 100`, true);
-        runQuery();
+        runText(`SELECT *\nFROM ${table.name}\nLIMIT 100`);
     });
     const rows = element("span", "table-rows", compactNumber.format(table.rows));
     rows.title = plural(table.rows, "row");
@@ -515,6 +582,8 @@ async function loadTables() {
         }
         schemaList.replaceChildren(...tables.map(tableEntry));
         filterTables(); // In case a filter was typed while the tables loaded.
+        tableNames = new Set(tables.map((table) => table.name.toLowerCase()));
+        renderEditor();
     } catch (error) {
         schemaList.replaceChildren(element("li", "side-message is-error", `Cannot load the tables: ${error.message}`));
     }
@@ -601,11 +670,7 @@ function exampleItem(example) {
     );
     item.addEventListener("click", () => {
         setExamplesOpen(false);
-        if (runButton.disabled) {
-            return; // A query is running; keep the editor as it is.
-        }
-        writeToEditor(example.sql, true);
-        runQuery();
+        runText(example.sql);
     });
     return item;
 }
@@ -660,7 +725,9 @@ const HISTORY_LIMIT = 50;
 function loadHistory() {
     try {
         const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? "[]");
-        return Array.isArray(saved) ? saved.filter((entry) => typeof entry?.sql === "string") : [];
+        // Skip anything malformed, in case the stored list was edited by hand.
+        const valid = (entry) => typeof entry?.sql === "string" && typeof entry.at === "number";
+        return Array.isArray(saved) ? saved.filter(valid) : [];
     } catch {
         return [];
     }
@@ -726,13 +793,7 @@ function historyItem(entry, now) {
     const run = element("button", "history-run", "Run");
     run.type = "button";
     run.title = "Run this query again";
-    run.addEventListener("click", () => {
-        if (runButton.disabled) {
-            return; // A query is running; keep the editor as it is.
-        }
-        writeToEditor(entry.sql, true);
-        runQuery();
-    });
+    run.addEventListener("click", () => runText(entry.sql));
 
     item.append(open, run);
     return item;
@@ -785,6 +846,7 @@ editor.addEventListener("keydown", (event) => {
     }
 });
 
+renderEditor();
 loadTables();
 loadExamples();
 refreshCluster();
