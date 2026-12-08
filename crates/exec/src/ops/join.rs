@@ -13,6 +13,11 @@
 //! gives a single hashable, comparable key for any number of key columns of any type.
 //! Matching rows are gathered with `take`, one column at a time, so the output is built
 //! with vectorized copies rather than row by row.
+//!
+//! A join is the one operator whose output can be far larger than its inputs: with no
+//! equality keys it pairs every row with every row. So the output is built in chunks, the
+//! deadline is checked after each one, and a join that grows past `max_rows` stops with an
+//! error instead of filling the memory.
 
 use std::collections::hash_map::Entry;
 
@@ -24,6 +29,7 @@ use arrow::record_batch::RecordBatch;
 use arrow::row::{RowConverter, Rows, SortField};
 use common::Expr;
 
+use crate::context::Deadline;
 use crate::error::{ExecError, Result};
 use crate::eval::evaluate_predicate;
 use crate::hash::KeyMap;
@@ -35,7 +41,17 @@ pub struct JoinSpec<'a> {
     pub filter: Option<&'a Expr>,
     /// The output schema: left columns, then right columns.
     pub schema: &'a SchemaRef,
+    /// The most rows the join may produce; [`MAX_ROWS`] unless a test wants fewer.
+    pub max_rows: usize,
+    pub deadline: Deadline,
 }
+
+/// The most rows one join may produce. The largest TPC-H join at scale factor 1 produces
+/// about 6 million.
+pub const MAX_ROWS: usize = 10_000_000;
+
+/// How many row pairs a cross product builds at a time.
+const CROSS_CHUNK: usize = 1 << 16;
 
 /// Marks the end of a chain in [`BuildTable::next`].
 const NONE: u32 = u32::MAX;
@@ -66,6 +82,7 @@ pub fn hash_join(
     let build = concat_batches(&build[0].schema(), &build)?;
 
     let mut output = Vec::new();
+    let mut produced = 0;
     let mut emit = |probe: &RecordBatch, probe_idx: Vec<u32>, build_idx: Vec<u32>| {
         let (probe_idx, build_idx) = (UInt32Array::from(probe_idx), UInt32Array::from(build_idx));
         let (left, left_idx, right, right_idx) = if swapped {
@@ -73,19 +90,35 @@ pub fn hash_join(
         } else {
             (probe, &probe_idx, &build, &build_idx)
         };
-        push_matches(&mut output, (left, left_idx), (right, right_idx), spec)
+        produced += push_matches(&mut output, (left, left_idx), (right, right_idx), spec)?;
+        if produced > spec.max_rows {
+            return Err(ExecError::TooManyRows(spec.max_rows));
+        }
+        spec.deadline.check()
     };
 
     if build_keys.is_empty() {
-        // No equality keys: every probe row matches every build row (a cross product).
+        // No equality keys: every probe row matches every build row (a cross product). The
+        // pairs are made a chunk at a time, so they never all sit in memory.
         let build_rows = build.num_rows() as u32;
         for batch in &probe {
-            let rows = batch.num_rows() as u32;
-            let probe_idx = (0..rows)
-                .flat_map(|p| std::iter::repeat_n(p, build_rows as usize))
-                .collect();
-            let build_idx = (0..rows).flat_map(|_| 0..build_rows).collect();
-            emit(batch, probe_idx, build_idx)?;
+            let (mut probe_idx, mut build_idx) = (Vec::new(), Vec::new());
+            for p in 0..batch.num_rows() as u32 {
+                for b in 0..build_rows {
+                    probe_idx.push(p);
+                    build_idx.push(b);
+                    if probe_idx.len() == CROSS_CHUNK {
+                        emit(
+                            batch,
+                            std::mem::take(&mut probe_idx),
+                            std::mem::take(&mut build_idx),
+                        )?;
+                    }
+                }
+            }
+            if !probe_idx.is_empty() {
+                emit(batch, probe_idx, build_idx)?;
+            }
         }
         return Ok(output);
     }
@@ -107,6 +140,10 @@ pub fn hash_join(
                 probe_idx.push(row as u32);
                 build_idx.push(next);
                 next = table.next[next as usize];
+            }
+            // Many build rows can share a key, so even one batch's matches can be too many.
+            if probe_idx.len() > spec.max_rows {
+                return Err(ExecError::TooManyRows(spec.max_rows));
             }
         }
         if !probe_idx.is_empty() {
@@ -183,14 +220,14 @@ fn key_nulls(batch: &RecordBatch, keys: &[usize]) -> Option<NullBuffer> {
     })
 }
 
-/// Builds the output rows for matched `(left row, right row)` pairs and applies the join's
-/// extra filter.
+/// Builds the output rows for matched `(left row, right row)` pairs, applies the join's
+/// extra filter, and returns how many rows are left.
 fn push_matches(
     output: &mut Vec<RecordBatch>,
     (left, left_idx): (&RecordBatch, &UInt32Array),
     (right, right_idx): (&RecordBatch, &UInt32Array),
     spec: &JoinSpec,
-) -> Result<()> {
+) -> Result<usize> {
     let rows = left_idx.len();
     let mut columns = Vec::with_capacity(left.num_columns() + right.num_columns());
     for column in left.columns() {
@@ -204,8 +241,69 @@ fn push_matches(
         let keep = evaluate_predicate(filter, &joined)?;
         joined = filter_record_batch(&joined, &keep)?;
     }
-    if joined.num_rows() > 0 {
+    let rows = joined.num_rows();
+    if rows > 0 {
         output.push(joined);
     }
-    Ok(())
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    use super::*;
+
+    fn column(name: &str, values: impl IntoIterator<Item = i64>) -> RecordBatch {
+        let schema = Schema::new(vec![Field::new(name, DataType::Int64, true)]);
+        let values: Int64Array = values.into_iter().collect();
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(values)]).unwrap()
+    }
+
+    /// A join with no equality keys of `0..left` with `0..right`.
+    fn cross(left: i64, right: i64, max_rows: usize, deadline: Deadline) -> Result<usize> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let spec = JoinSpec {
+            left_keys: &[],
+            right_keys: &[],
+            filter: None,
+            schema: &schema,
+            max_rows,
+            deadline,
+        };
+        let output = hash_join(
+            vec![column("a", 0..left)],
+            vec![column("b", 0..right)],
+            &spec,
+        )?;
+        Ok(output.iter().map(RecordBatch::num_rows).sum())
+    }
+
+    #[test]
+    fn a_cross_product_larger_than_a_chunk_keeps_every_pair() {
+        assert_eq!(
+            cross(300, 300, MAX_ROWS, Deadline::default()).unwrap(),
+            90_000
+        );
+    }
+
+    #[test]
+    fn a_join_stops_when_it_grows_past_its_row_limit() {
+        let error = cross(300, 300, 50_000, Deadline::default()).unwrap_err();
+        assert!(matches!(error, ExecError::TooManyRows(50_000)), "{error}");
+    }
+
+    #[test]
+    fn a_join_stops_when_its_time_is_up() {
+        let past = Deadline(Some(Instant::now() - Duration::from_secs(1)));
+        let error = cross(3, 3, MAX_ROWS, past).unwrap_err();
+        assert!(matches!(error, ExecError::TimedOut), "{error}");
+    }
 }

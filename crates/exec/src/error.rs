@@ -26,6 +26,18 @@ pub enum ExecError {
     /// The plan reads the output of a stage that the context does not provide.
     #[error("no input rows for stage {0}")]
     MissingStageInput(usize),
+
+    /// The plan ran past the deadline in its context.
+    #[error("the query ran past its time limit")]
+    TimedOut,
+
+    /// A join produced more rows than it may hold in memory, which usually means it has no
+    /// equality condition and pairs every row with every row.
+    #[error(
+        "a join produced more than {} million rows; join on equal columns to keep the result smaller",
+        .0 / 1_000_000
+    )]
+    TooManyRows(usize),
 }
 
 pub type Result<T, E = ExecError> = std::result::Result<T, E>;

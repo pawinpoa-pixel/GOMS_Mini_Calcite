@@ -1,17 +1,36 @@
 //! What an executing plan needs from its surroundings.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use adapters::Catalog;
 use arrow::record_batch::RecordBatch;
 
-/// The tables a plan can read, which of their partitions to read, and the outputs of
-/// earlier stages.
+use crate::error::{ExecError, Result};
+
+/// The tables a plan can read, which of their partitions to read, the outputs of earlier
+/// stages, and when to give up.
 #[derive(Debug, Clone)]
 pub struct ExecContext {
     catalog: Catalog,
     partition: Option<usize>,
     stage_inputs: HashMap<usize, Vec<RecordBatch>>,
+    deadline: Deadline,
+}
+
+/// When a running plan must stop, if ever. Operators check it between batches, so a plan
+/// stops soon after its time is up rather than running to the end.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Deadline(pub Option<Instant>);
+
+impl Deadline {
+    /// Fails once the deadline has passed.
+    pub fn check(self) -> Result<()> {
+        match self.0 {
+            Some(at) if Instant::now() > at => Err(ExecError::TimedOut),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl ExecContext {
@@ -21,7 +40,18 @@ impl ExecContext {
             catalog,
             partition: None,
             stage_inputs: HashMap::new(),
+            deadline: Deadline::default(),
         }
+    }
+
+    /// Stops the plan with [`ExecError::TimedOut`] once `deadline` has passed.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Deadline(Some(deadline));
+        self
+    }
+
+    pub fn deadline(&self) -> Deadline {
+        self.deadline
     }
 
     /// Reads only partition `partition` of each scanned table, as one worker task does.

@@ -8,6 +8,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use adapters::{Catalog, Format};
 use clap::Parser;
@@ -35,6 +36,14 @@ struct Args {
     /// Read TPC-H tables from MINICALCITE_POSTGRES_URL instead of local files.
     #[arg(long)]
     postgres: bool,
+
+    /// How many queries may run at once; more are turned away until one finishes.
+    #[arg(long, default_value_t = coordinator::MAX_RUNNING)]
+    max_queries: usize,
+
+    /// How many seconds a query may run before it is stopped.
+    #[arg(long, default_value_t = coordinator::TIME_LIMIT.as_secs_f64())]
+    time_limit: f64,
 }
 
 #[tokio::main]
@@ -48,12 +57,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Catalog::tpch(&args.data, args.format)
             .map_err(|e| format!("cannot load the tables in {}: {e}", args.data.display()))?
     };
-    let coordinator = Arc::new(Coordinator::new(catalog, args.workers.clone()));
+    let time_limit = Duration::try_from_secs_f64(args.time_limit)
+        .ok()
+        .filter(|limit| !limit.is_zero())
+        .ok_or("--time-limit must be a positive number of seconds")?;
+    let coordinator =
+        Coordinator::new(catalog, args.workers.clone()).with_limits(args.max_queries, time_limit);
+    let coordinator = Arc::new(coordinator);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     eprintln!(
         "coordinator listening on http://{}, workers: {}",
         args.listen,
         args.workers.join(", ")
+    );
+    eprintln!(
+        "at most {} queries at once, each stopped after {} s",
+        args.max_queries, args.time_limit
     );
     axum::serve(listener, coordinator::server::router(coordinator)).await?;
     Ok(())

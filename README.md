@@ -120,8 +120,9 @@ single-partition scan, with no separate convention converter.
 
 The coordinator also serves a web console at <http://127.0.0.1:7000/>. It has a SQL editor
 with a table browser, an Examples menu of the TPC-H queries, and a Cluster card that shows
-each worker's health live (kill a worker and it turns red while queries keep working). It
-shows each query's result together with its plan:
+each worker's health live (kill a worker and it turns red while queries keep working). A
+History card lists the queries run from your browser (kept in its local storage), to open or
+run again. It shows each query's result together with its plan:
 
 - **Rows**: the result as a table (the first 1000 rows).
 - **Optimizer**: the logical plan from the SQL, the rewrite rules that fired in each
@@ -141,6 +142,20 @@ mid-query (a failed request), it probes again, drops the dead workers, re-runs t
 finished tasks whose output was on them (task ids are stable and tasks deterministic), and
 retries the failing stage on the live workers. The query then returns the same rows. A
 query fails only if no worker is left, or after 5 recoveries.
+
+### Query limits
+
+Anyone who can reach the coordinator can run any query, so it keeps each one in bounds:
+
+- At most 4 queries run at once (`--max-queries`). Another is turned away with
+  `503 Service Unavailable` until one finishes; `EXPLAIN` is never turned away.
+- A query is stopped after 30 seconds (`--time-limit`, in seconds). Each task carries the
+  time left, so the workers stop their tasks too and keep no output.
+- A join stops once it has produced 10 million rows. A join without an equal-columns
+  condition pairs every row with every row, and would otherwise fill the memory.
+
+A query stopped by a limit fails with `400 Bad Request` and a message that says which
+limit it hit. The workers are not blamed, so no worker is marked dead.
 
 ### Docker
 

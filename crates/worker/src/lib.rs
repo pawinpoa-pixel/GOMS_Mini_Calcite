@@ -9,10 +9,13 @@
 //!
 //! A task first fetches the output of the stages it reads, from whichever workers ran
 //! them, then executes its plan fragment. Its output stays in memory until the query ends.
+//! A task that runs past its time limit stops, keeps nothing, and is answered with 422, as
+//! is one that hits another query limit; other failures get 500.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use adapters::Catalog;
 use axum::Router;
@@ -47,7 +50,15 @@ pub enum WorkerError {
 
 impl IntoResponse for WorkerError {
     fn into_response(self) -> Response {
-        (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()).into_response()
+        // A query that asks too much fails the same way on any worker, so the coordinator
+        // passes it on rather than treating the worker as broken.
+        let status = match self {
+            WorkerError::Exec(ExecError::TimedOut | ExecError::TooManyRows(_)) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, self.to_string()).into_response()
     }
 }
 
@@ -72,9 +83,15 @@ impl Worker {
     }
 
     async fn run_task(&self, request: TaskRequest) -> Result<TaskResponse, WorkerError> {
+        let deadline = request
+            .time_limit_ms
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
         let mut ctx = ExecContext::new(self.catalog.clone());
         if let Some(partition) = request.partition {
             ctx = ctx.with_partition(partition);
+        }
+        if let Some(deadline) = deadline {
+            ctx = ctx.with_deadline(deadline);
         }
         // Fetch every input piece at the same time; they come from different workers.
         let mut fetches = JoinSet::new();
@@ -124,6 +141,11 @@ impl Worker {
         let (outputs, rows, partitioned) = tokio::task::spawn_blocking(run)
             .await
             .expect("task execution panicked")?;
+        // The coordinator has given up on a query that ran out of time, and may already have
+        // asked to forget it, so a late output would never be freed.
+        if deadline.is_some_and(|at| Instant::now() > at) {
+            return Err(ExecError::TimedOut.into());
+        }
         let mut stored = self.outputs.lock().unwrap();
         for (bucket, output) in outputs.into_iter().enumerate() {
             let key = (
@@ -256,6 +278,7 @@ mod tests {
                 buckets: 4,
             }),
             inputs: vec![],
+            time_limit_ms: None,
         };
         assert_eq!(worker.run_task(request.clone()).await.unwrap().rows, 3);
         let first = worker.outputs.lock().unwrap().clone();
@@ -272,7 +295,7 @@ mod tests {
         assert_eq!(*worker.outputs.lock().unwrap(), first);
         let other_query = TaskRequest {
             query: 2,
-            ..request
+            ..request.clone()
         };
         worker.run_task(other_query).await.unwrap();
         assert_eq!(worker.outputs_held(), 8);
@@ -288,8 +311,25 @@ mod tests {
             forget_query(State(worker.clone()), Path(1)).await,
             StatusCode::NO_CONTENT
         );
-        let remaining = worker.outputs.lock().unwrap();
+        let remaining = worker.outputs.lock().unwrap().clone();
         assert_eq!(remaining.len(), 4);
         assert!(remaining.keys().all(|key| key.0 == 2));
+
+        // A task without time left stops, keeps nothing, and says why with a 422.
+        let late = TaskRequest {
+            query: 3,
+            time_limit_ms: Some(0),
+            ..request
+        };
+        let error = worker.run_task(late).await.unwrap_err();
+        assert!(
+            matches!(error, WorkerError::Exec(ExecError::TimedOut)),
+            "{error}"
+        );
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(worker.outputs_held(), 4);
     }
 }

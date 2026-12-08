@@ -1048,6 +1048,114 @@ body {
     color: var(--muted);
 }
 
+/* The History card: one row per past query, with a button to run it again. */
+.history-clear,
+.history-run {
+    padding: 2px 9px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--surface);
+    color: var(--accent);
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+}
+
+.history-clear {
+    margin-left: auto;
+    color: var(--muted);
+}
+
+.history-clear:hover,
+.history-run:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.history-list {
+    max-height: 330px;
+    margin: 0;
+    padding: 0;
+    overflow-y: auto;
+    list-style: none;
+}
+
+.history-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-right: 14px;
+    border-bottom: 1px solid var(--border);
+}
+
+.history-item:last-child {
+    border-bottom: 0;
+}
+
+.history-item:hover {
+    background: var(--surface-alt);
+}
+
+.history-open {
+    display: grid;
+    flex: 1;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    gap: 2px 14px;
+    align-items: center;
+    min-width: 0;
+    padding: 8px 4px 8px 16px;
+    border: 0;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.history-open:focus-visible {
+    border-radius: 6px;
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+.history-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok);
+}
+
+.history-sql {
+    overflow: hidden;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.history-summary {
+    color: var(--muted);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.history-time {
+    min-width: 5.5em;
+    color: var(--muted);
+    font-size: 12px;
+    text-align: right;
+    white-space: nowrap;
+}
+
+.history-item.is-failed .history-dot {
+    background: var(--error);
+}
+
+.history-item.is-failed .history-summary {
+    color: var(--error);
+}
+
 /* Below tablet width the sidebar moves under the console and stops following the scroll. */
 @media (max-width: 900px) {
     .page {
@@ -1066,7 +1174,8 @@ body {
 }
 
 /* On narrow screens (phones) hide the header tag, which would crowd the bar, and the
-   keyboard shortcut hint, and let the Examples menu use the toolbar's width. */
+   keyboard shortcut hint, let the Examples menu use the toolbar's width, and wrap past
+   queries onto two lines. */
 @media (max-width: 640px) {
     .app-header {
         padding: 0 16px;
@@ -1098,5 +1207,18 @@ body {
         right: 8px;
         left: 8px;
         width: auto;
+    }
+
+    /* A past query's SQL gets its own line, with the outcome and time under it. */
+    .history-open {
+        grid-template-columns: auto minmax(0, 1fr) auto;
+    }
+
+    .history-sql {
+        grid-column: 2 / -1;
+    }
+
+    .history-summary {
+        grid-column: 2;
     }
 }

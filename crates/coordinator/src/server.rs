@@ -58,10 +58,14 @@ fn frontend_file<S: Clone + Send + Sync + 'static>(
     get(move || async move { ([(header::CONTENT_TYPE, content_type)], body) })
 }
 
-/// The HTTP status for a failed query: the client's fault or the server's.
+/// The HTTP status for a failed query: the client's fault, a full cluster, or the server's
+/// fault.
 pub(crate) fn error_status(error: &CoordinatorError) -> StatusCode {
     match error {
-        CoordinatorError::Sql(_) | CoordinatorError::Unsupported(_) => StatusCode::BAD_REQUEST,
+        CoordinatorError::Sql(_)
+        | CoordinatorError::Unsupported(_)
+        | CoordinatorError::Limit(_) => StatusCode::BAD_REQUEST,
+        CoordinatorError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -209,5 +213,13 @@ mod tests {
             reply["error"].as_str().unwrap().contains("without workers"),
             "{reply}"
         );
+    }
+
+    #[test]
+    fn a_full_cluster_is_unavailable_and_a_query_over_its_limits_is_refused() {
+        let busy = CoordinatorError::Busy(4);
+        assert_eq!(error_status(&busy), StatusCode::SERVICE_UNAVAILABLE);
+        let limit = CoordinatorError::Limit("the query ran past its time limit".into());
+        assert_eq!(error_status(&limit), StatusCode::BAD_REQUEST);
     }
 }

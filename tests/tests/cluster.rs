@@ -460,6 +460,30 @@ async fn errors_reach_the_caller() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_query_out_of_time_is_stopped_everywhere() {
+    let cluster = Cluster::start(sales()).await;
+    let hurried = Coordinator::new(sales(), cluster.urls.clone())
+        .with_limits(4, std::time::Duration::from_millis(1));
+    let sql = "SELECT region, sum(price) AS total FROM sales GROUP BY region";
+    let error = hurried.query(sql).await.unwrap_err();
+    // The coordinator or a worker noticed first; either way it is the query's fault.
+    assert!(matches!(error, CoordinatorError::Limit(_)), "{error}");
+    assert!(error.to_string().contains("time limit"), "{error}");
+    // Tasks still running on the workers stop too and keep nothing.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cluster
+        .workers
+        .iter()
+        .any(|worker| worker.outputs_held() > 0)
+    {
+        assert!(std::time::Instant::now() < deadline, "outputs were kept");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The workers are fine, and a coordinator with time to spare gets the answer.
+    assert_eq!(cluster.run(sql).await.unwrap().0.num_rows(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unavailable_workers_return_an_error() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());

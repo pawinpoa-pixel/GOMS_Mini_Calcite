@@ -9,6 +9,10 @@
 //! dead ones, and re-runs the finished tasks whose output was on a dead worker (oldest
 //! stage first) before retrying the stage that failed. Task ids are stable and tasks are
 //! deterministic, so a re-run produces the same output under the same URL path.
+//!
+//! Anyone who can reach the coordinator can run any query, so each run has limits: only a
+//! few queries run at once, and each has a time limit. Every task carries the time left, so
+//! the workers stop too when the time is up, not only the coordinator.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -24,6 +28,7 @@ use common::{Distribution, LogicalPlan, PhysicalPlan};
 use optimizer::Optimized;
 use serde::Serialize;
 use sql::{PlannedStatement, plan_sql};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::error::{CoordinatorError, Result};
@@ -41,6 +46,12 @@ const TASK_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a worker that failed is skipped without probing it again.
 const DEAD_FOR: Duration = Duration::from_secs(10);
 
+/// How many queries may run at once, unless [`Coordinator::with_limits`] says otherwise.
+pub const MAX_RUNNING: usize = 4;
+
+/// How long a query may run, unless [`Coordinator::with_limits`] says otherwise.
+pub const TIME_LIMIT: Duration = Duration::from_secs(30);
+
 /// Workers that failed, and when.
 type Dead = Arc<Mutex<HashMap<String, Instant>>>;
 
@@ -51,6 +62,10 @@ pub struct Coordinator {
     next_query: AtomicU64,
     dead: Dead,
     task_timeout: Duration,
+    /// One permit per query that may run at the same time.
+    running: Semaphore,
+    max_running: usize,
+    time_limit: Duration,
 }
 
 /// Which planner produced a distributed plan.
@@ -156,7 +171,19 @@ impl Coordinator {
             next_query: AtomicU64::new(1),
             dead: Dead::default(),
             task_timeout: TASK_TIMEOUT,
+            running: Semaphore::new(MAX_RUNNING),
+            max_running: MAX_RUNNING,
+            time_limit: TIME_LIMIT,
         }
+    }
+
+    /// Runs at most `max_running` queries at once, turning others away, and stops a query
+    /// that takes longer than `time_limit`.
+    pub fn with_limits(mut self, max_running: usize, time_limit: Duration) -> Self {
+        self.running = Semaphore::new(max_running);
+        self.max_running = max_running;
+        self.time_limit = time_limit;
+        self
     }
 
     /// The tables queries can read.
@@ -276,8 +303,25 @@ impl Coordinator {
                 "a cluster without workers".into(),
             ));
         }
+        let Ok(_permit) = self.running.try_acquire() else {
+            return Err(CoordinatorError::Busy(self.max_running));
+        };
         let query = self.next_query.fetch_add(1, Ordering::Relaxed);
-        let result = self.run_stages(query, plan).await;
+        let deadline = Instant::now() + self.time_limit;
+        let out_of_time = || {
+            CoordinatorError::Limit(format!(
+                "the query ran longer than its time limit of {} and was stopped",
+                seconds(self.time_limit)
+            ))
+        };
+        let running = self.run_stages(query, plan, deadline);
+        let result = match tokio::time::timeout(self.time_limit, running).await {
+            Err(_) => Err(out_of_time()),
+            // A worker that stopped its task in time may answer just before the timer above
+            // goes off. Its message does not say how long the limit is, so it is replaced.
+            Ok(Err(CoordinatorError::Limit(_))) if Instant::now() >= deadline => Err(out_of_time()),
+            Ok(result) => result,
+        };
         // The outputs are no longer needed, whether the query succeeded or not. Dead
         // workers just fail the request.
         let mut cleanups = JoinSet::new();
@@ -366,7 +410,12 @@ impl Coordinator {
             .collect()
     }
 
-    async fn run_stages(&self, query: u64, plan: &PhysicalPlan) -> Result<QueryOutput> {
+    async fn run_stages(
+        &self,
+        query: u64,
+        plan: &PhysicalPlan,
+        deadline: Instant,
+    ) -> Result<QueryOutput> {
         let stages = fragment(plan)?;
         let mut live = self.live_workers().await;
         if live.is_empty() {
@@ -375,7 +424,8 @@ impl Coordinator {
         let mut reports: Vec<StageReport> = Vec::new();
         let mut recoveries = 0;
         loop {
-            let error = match self.step(query, &stages, &mut reports, &live).await {
+            let step = self.step(query, &stages, &mut reports, &live, deadline);
+            let error = match step.await {
                 Ok(Some(ipc)) => {
                     return Ok(QueryOutput {
                         ipc,
@@ -383,6 +433,7 @@ impl Coordinator {
                     });
                 }
                 Ok(None) => continue,
+                Err(error @ CoordinatorError::Limit(_)) => return Err(error),
                 Err(error) => error,
             };
             // A failure that did not lose a worker is not one recovery can fix.
@@ -403,6 +454,7 @@ impl Coordinator {
         stages: &[Stage],
         reports: &mut Vec<StageReport>,
         live: &[String],
+        deadline: Instant,
     ) -> Result<Option<Vec<u8>>> {
         for s in 0..reports.len() {
             let lost: Vec<usize> = (0..reports[s].tasks.len())
@@ -411,9 +463,12 @@ impl Coordinator {
             if lost.is_empty() {
                 continue;
             }
-            let rerun = self
-                .run_tasks(query, &stages[s], stages, reports, &lost, live)
-                .await?;
+            let tasks = Tasks {
+                stage: &stages[s],
+                tasks: &lost,
+                deadline,
+            };
+            let rerun = self.run_tasks(query, tasks, stages, reports, live).await?;
             for (task, worker, rows) in rerun {
                 let slot = &mut reports[s].tasks[task];
                 slot.0 = worker;
@@ -432,7 +487,12 @@ impl Coordinator {
             for stage in &ready {
                 let stage_partitions = self.partitions(stage)?;
                 let all: Vec<usize> = (0..stage_partitions.len()).collect();
-                self.spawn_tasks(&mut running, query, stage, stages, reports, &all, live)?;
+                let tasks = Tasks {
+                    stage,
+                    tasks: &all,
+                    deadline,
+                };
+                self.spawn_tasks(&mut running, query, tasks, stages, reports, live)?;
                 partitions.push(stage_partitions);
             }
             let mut done: Vec<Vec<(String, Option<usize>, usize)>> = partitions
@@ -470,19 +530,18 @@ impl Coordinator {
         })
     }
 
-    /// Runs the given tasks of `stage` at the same time on the live workers. Returns
-    /// `(task, worker, rows)` for each. `reports` holds the stages before this one.
+    /// Runs the given tasks at the same time on the live workers. Returns
+    /// `(task, worker, rows)` for each. `reports` holds the stages before theirs.
     async fn run_tasks(
         &self,
         query: u64,
-        stage: &Stage,
+        tasks: Tasks<'_>,
         stages: &[Stage],
         reports: &[StageReport],
-        tasks: &[usize],
         live: &[String],
     ) -> Result<Vec<(usize, String, usize)>> {
         let mut running = JoinSet::new();
-        self.spawn_tasks(&mut running, query, stage, stages, reports, tasks, live)?;
+        self.spawn_tasks(&mut running, query, tasks, stages, reports, live)?;
         Ok(finish(running)
             .await?
             .into_iter()
@@ -490,20 +549,23 @@ impl Coordinator {
             .collect())
     }
 
-    /// Starts the given tasks of `stage` on the live workers. Each reports
-    /// `(stage, task, worker, rows)` when done. `reports` holds the stages it reads.
-    #[allow(clippy::too_many_arguments)]
+    /// Starts the given tasks on the live workers. Each reports `(stage, task, worker, rows)`
+    /// when done. `reports` holds the stages they read.
     fn spawn_tasks(
         &self,
         running: &mut JoinSet<Result<TaskDone>>,
         query: u64,
-        stage: &Stage,
+        Tasks {
+            stage,
+            tasks,
+            deadline,
+        }: Tasks,
         stages: &[Stage],
         reports: &[StageReport],
-        tasks: &[usize],
         live: &[String],
     ) -> Result<()> {
         let partitions = self.partitions(stage)?;
+        let time_left = deadline.saturating_duration_since(Instant::now());
         for &task in tasks {
             let partition = partitions[task];
             let worker = live[task % live.len()].clone();
@@ -548,6 +610,8 @@ impl Coordinator {
                     _ => None,
                 },
                 inputs,
+                // Rounded up, so a worker never stops before the coordinator's deadline.
+                time_limit_ms: Some(time_left.as_micros().div_ceil(1000) as u64),
             };
             let client = self.client.clone();
             let dead = self.dead.clone();
@@ -566,6 +630,18 @@ impl Coordinator {
 
 /// `(stage, task, worker, rows)` for a finished task.
 type TaskDone = (usize, usize, String, usize);
+
+/// Some tasks of one stage, and when the query's time is up.
+struct Tasks<'a> {
+    stage: &'a Stage,
+    tasks: &'a [usize],
+    deadline: Instant,
+}
+
+/// "30 s", or "1.5 s".
+fn seconds(duration: Duration) -> String {
+    format!("{} s", duration.as_secs_f64())
+}
 
 /// Waits for every started task. Fails with the first error.
 async fn finish(mut running: JoinSet<Result<TaskDone>>) -> Result<Vec<TaskDone>> {
@@ -620,6 +696,10 @@ async fn checked(
     }
     let status = response.status();
     let message = response.text().await.unwrap_or_default();
+    // The worker stopped the query for asking too much, which is the query's fault.
+    if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        return Err(CoordinatorError::Limit(message));
+    }
     Err(CoordinatorError::Worker {
         url: url.to_string(),
         message: format!("{status}: {message}"),
@@ -681,6 +761,22 @@ mod tests {
         assert_eq!(tasks.last(), Some(&"1 task"));
         assert_eq!(explain.stages.last().unwrap().output, None);
         assert!(explain.stages[0].output.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_full_cluster_turns_queries_away_but_still_explains() {
+        // No query may run, so none reaches the (absent) workers.
+        let cluster = coordinator(3).with_limits(0, TIME_LIMIT);
+        let error = cluster.query("SELECT k FROM t").await.unwrap_err();
+        assert!(matches!(error, CoordinatorError::Busy(0)), "{error}");
+        assert!(
+            error.to_string().starts_with("the cluster is busy"),
+            "{error}"
+        );
+        assert!(matches!(
+            cluster.query("EXPLAIN SELECT k FROM t").await,
+            Ok(QueryResult::Explain(_))
+        ));
     }
 
     #[test]

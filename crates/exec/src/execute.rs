@@ -29,6 +29,7 @@ use crate::parallel::{both, on_threads};
 /// Runs `plan` and returns its output batches. Batches may differ in size, and there may
 /// be none at all if the result is empty.
 pub fn execute(plan: &PhysicalPlan, ctx: &ExecContext) -> Result<Vec<RecordBatch>> {
+    ctx.deadline().check()?;
     let schema = plan.schema()?.to_arrow();
     if let Some(batches) = try_source_plan(plan, ctx)? {
         return Ok(batches);
@@ -55,6 +56,8 @@ pub fn execute(plan: &PhysicalPlan, ctx: &ExecContext) -> Result<Vec<RecordBatch
                 right_keys,
                 filter: filter.as_ref(),
                 schema: &schema,
+                max_rows: join::MAX_ROWS,
+                deadline: ctx.deadline(),
             };
             let (left, right) = both(|| run(left), || run(right));
             join::hash_join(left?, right?, &spec)?
@@ -136,6 +139,7 @@ impl<'a> Pipeline<'a> {
         let run_partition = |partition: usize| -> Result<Vec<RecordBatch>> {
             let mut output = Vec::new();
             'batches: for batch in scan.read(partition)? {
+                ctx.deadline().check()?;
                 let mut batch = batch?;
                 for step in &self.steps {
                     batch = match step {

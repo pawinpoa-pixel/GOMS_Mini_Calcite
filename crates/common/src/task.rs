@@ -24,6 +24,10 @@ pub struct TaskRequest {
     pub output_partitioning: Option<HashPartitioning>,
     /// Where to fetch the output of every stage that the plan reads with `StageInput`.
     pub inputs: Vec<StageOutput>,
+    /// How many milliseconds the task may take before the worker stops it, or `None` for no
+    /// limit. A duration rather than a time of day, since clocks differ between machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit_ms: Option<u64>,
 }
 
 /// Hash exchange output parameters shared by every producer task.

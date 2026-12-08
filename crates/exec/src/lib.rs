@@ -4,7 +4,7 @@ pub mod context;
 pub mod error;
 pub mod eval;
 pub mod scalar;
-pub use context::ExecContext;
+pub use context::{Deadline, ExecContext};
 pub use error::{ExecError, Result};
 
 pub mod execute;

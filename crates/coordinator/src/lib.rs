@@ -17,8 +17,8 @@ pub use distribute::distribute;
 pub use error::{CoordinatorError, Result};
 pub use fragment::{Parallelism, Stage, fragment};
 pub use schedule::{
-    Coordinator, ExplainedStage, Explanation, PlanSource, QueryOutput, QueryResult, StageReport,
-    WorkerStatus,
+    Coordinator, ExplainedStage, Explanation, MAX_RUNNING, PlanSource, QueryOutput, QueryResult,
+    StageReport, TIME_LIMIT, WorkerStatus,
 };
 
 #[cfg(test)]
@@ -62,6 +62,7 @@ mod tests {
                         stage: 0,
                         urls: vec!["http://127.0.0.1:7001/x".into()],
                     }],
+                    time_limit_ms: Some(30_000),
                 });
             }
         }

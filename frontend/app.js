@@ -1,5 +1,5 @@
 // The query console: sends the SQL in the editor to the coordinator and shows the result,
-// and lists the tables it can query.
+// lists the tables it can query, and keeps a history of the queries run from this browser.
 
 const editor = document.getElementById("sql");
 const runButton = document.getElementById("run");
@@ -15,6 +15,9 @@ const workerList = document.getElementById("worker-list");
 const clusterNote = document.getElementById("cluster-note");
 const examplesButton = document.getElementById("examples-button");
 const examplesMenu = document.getElementById("examples-menu");
+const historyList = document.getElementById("history-list");
+const historyNote = document.getElementById("history-note");
+const historyClear = document.getElementById("history-clear");
 
 const isMac = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform);
 document.getElementById("shortcut").textContent = isMac ? "⌘ Enter" : "Ctrl Enter";
@@ -378,6 +381,7 @@ async function runQuery() {
     if (sql === "" || runButton.disabled) {
         return;
     }
+    const startedAt = Date.now();
     runButton.disabled = true;
     runLabel.textContent = "Running…";
     results.classList.add("is-stale");
@@ -393,17 +397,23 @@ async function runQuery() {
             error: `The server answered ${response.status} without a query result.`,
         }));
         if (!response.ok || reply.error) {
-            showStatus("error", "Query failed");
+            // 503: as many queries as the coordinator allows are running; the query never ran.
+            showStatus("error", response.status === 503 ? "Cluster busy" : "Query failed");
             showMessage(reply.error, "results-error");
+            remember({ sql, at: startedAt, ok: false, summary: "Failed", error: reply.error });
         } else {
-            showStatus("ok", reply.kind === "rows"
+            const summary = reply.kind === "rows"
                 ? `${plural(reply.row_count, "row")} in ${milliseconds(reply.elapsed_ms)}`
-                : `Plan explained in ${milliseconds(reply.elapsed_ms)}`);
+                : `Plan explained in ${milliseconds(reply.elapsed_ms)}`;
+            showStatus("ok", summary);
             showReply(reply);
+            remember({ sql, at: startedAt, ok: true, summary });
         }
     } catch (error) {
+        const message = `Cannot reach the coordinator: ${error.message}`;
         showStatus("error", "Query failed");
-        showMessage(`Cannot reach the coordinator: ${error.message}`, "results-error");
+        showMessage(message, "results-error");
+        remember({ sql, at: startedAt, ok: false, summary: "Failed", error: message });
     } finally {
         results.classList.remove("is-stale");
         runButton.disabled = false;
@@ -642,6 +652,129 @@ examplesMenu.addEventListener("focusout", (event) => {
     }
 });
 
+// The History card: the queries run from this browser, newest first. They are kept in the
+// browser's local storage, so they survive a reload and each visitor sees only their own.
+const HISTORY_KEY = "mini-calcite.history";
+const HISTORY_LIMIT = 50;
+
+function loadHistory() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? "[]");
+        return Array.isArray(saved) ? saved.filter((entry) => typeof entry?.sql === "string") : [];
+    } catch {
+        return [];
+    }
+}
+
+let pastQueries = loadHistory();
+
+function saveHistory() {
+    try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(pastQueries));
+    } catch {
+        // Storage is off or full: the history lasts until the page is closed.
+    }
+}
+
+// Adds a run to the top. Running the same SQL again moves it up instead of listing it twice.
+function remember(entry) {
+    if (entry.error && entry.error.length > 500) {
+        entry.error = `${entry.error.slice(0, 500)}…`;
+    }
+    pastQueries = [entry, ...pastQueries.filter((old) => old.sql !== entry.sql)].slice(0, HISTORY_LIMIT);
+    saveHistory();
+    renderHistory();
+}
+
+const fullTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+
+function timeAgo(at, now) {
+    const seconds = (now - at) / 1000;
+    if (seconds < 45) return "just now";
+    if (seconds < 3600) return `${Math.max(1, Math.floor(seconds / 60))} min ago`;
+    if (seconds < 86400) return `${Math.floor(seconds / 3600)} h ago`;
+    return shortDate.format(at);
+}
+
+// The SQL on one line without its comments, such as the title line of an example.
+function oneLine(sql) {
+    return sql.replace(/--.*$/gm, "").replace(/\s+/g, " ").trim();
+}
+
+function historyItem(entry, now) {
+    const item = element("li", `history-item ${entry.ok ? "is-ok" : "is-failed"}`);
+
+    const open = element("button", "history-open");
+    open.type = "button";
+    open.title = `Open in the editor:\n\n${entry.sql}`;
+    const summary = element("span", "history-summary", entry.summary);
+    if (entry.error) {
+        summary.title = entry.error;
+    }
+    const time = element("span", "history-time", timeAgo(entry.at, now));
+    time.dataset.at = String(entry.at);
+    time.title = fullTime.format(entry.at);
+    open.append(
+        element("span", "history-dot"),
+        element("span", "history-sql", oneLine(entry.sql)),
+        summary,
+        time,
+    );
+    open.addEventListener("click", () => writeToEditor(entry.sql, true));
+
+    const run = element("button", "history-run", "Run");
+    run.type = "button";
+    run.title = "Run this query again";
+    run.addEventListener("click", () => {
+        if (runButton.disabled) {
+            return; // A query is running; keep the editor as it is.
+        }
+        writeToEditor(entry.sql, true);
+        runQuery();
+    });
+
+    item.append(open, run);
+    return item;
+}
+
+function renderHistory() {
+    const count = pastQueries.length;
+    historyNote.textContent = count === 0 ? "" : count === 1 ? "1 query" : `${count} queries`;
+    historyClear.hidden = count === 0;
+    const now = Date.now();
+    historyList.replaceChildren(...(count === 0
+        ? [element("li", "results-message", "Queries you run show up here, newest first. Click one to open it in the editor.")]
+        : pastQueries.map((entry) => historyItem(entry, now))));
+}
+
+historyClear.addEventListener("click", () => {
+    if (confirm("Clear the query history in this browser?")) {
+        pastQueries = [];
+        saveHistory();
+        renderHistory();
+    }
+});
+
+// Another tab of the console changed the history.
+window.addEventListener("storage", (event) => {
+    if (event.key === HISTORY_KEY || event.key === null) {
+        pastQueries = loadHistory();
+        renderHistory();
+    }
+});
+
+// Keeps "2 min ago" current without redrawing the list.
+setInterval(() => {
+    if (document.hidden) {
+        return;
+    }
+    const now = Date.now();
+    for (const time of historyList.querySelectorAll(".history-time")) {
+        time.textContent = timeAgo(Number(time.dataset.at), now);
+    }
+}, 30000);
+
 runButton.addEventListener("click", runQuery);
 schemaFilter.addEventListener("input", filterTables);
 
@@ -655,3 +788,4 @@ editor.addEventListener("keydown", (event) => {
 loadTables();
 loadExamples();
 refreshCluster();
+renderHistory();
