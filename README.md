@@ -125,11 +125,15 @@ single-partition scan, with no separate convention converter.
 
 The coordinator also serves a front page at <http://127.0.0.1:7000/> that explains the
 project (with the cluster's live status), and a web console at
-<http://127.0.0.1:7000/console>. The console has a SQL editor
+<http://127.0.0.1:7000/console>. Both share one look (black, acid green, monospace
+labels). The console has a SQL editor
 with line numbers and syntax colors, a table browser, an Examples menu of the TPC-H queries,
 and a Cluster card that shows each worker's health live (kill a worker and it turns red while
 queries keep working). A History card lists the queries run from your browser (kept in its
-local storage), to open or run again. Each query's result is shown together with its plan:
+local storage), to open or run again. Over each result, a strip of readouts counts up its
+rows, time, stages, tasks and rule firings, and names the planner. Each query's result is
+shown together with its plan (**Explain**, or ⌘/Ctrl+Shift+Enter, shows only the plan;
+press `?` for the keyboard shortcuts):
 
 - **Rows**: the result as a table (the first 1000 rows).
 - **Optimizer**: the logical plan from the SQL, the rewrite rules that fired in each

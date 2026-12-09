@@ -7,6 +7,9 @@ const editorHighlight = document.getElementById("sql-highlight");
 const editorLines = document.getElementById("sql-lines");
 const runButton = document.getElementById("run");
 const runLabel = document.getElementById("run-label");
+const explainButton = document.getElementById("explain");
+const shortcutsButton = document.getElementById("shortcuts-button");
+const shortcutsDialog = document.getElementById("shortcuts");
 const statusLine = document.getElementById("status");
 const results = document.getElementById("results");
 const resultsNote = document.getElementById("results-note");
@@ -21,9 +24,16 @@ const examplesMenu = document.getElementById("examples-menu");
 const historyList = document.getElementById("history-list");
 const historyNote = document.getElementById("history-note");
 const historyClear = document.getElementById("history-clear");
+const telemetry = document.getElementById("telemetry");
+const headerLive = document.getElementById("header-live");
+const headerLiveText = document.getElementById("header-live-text");
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 const isMac = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform);
 document.getElementById("shortcut").textContent = isMac ? "⌘ Enter" : "Ctrl Enter";
+for (const key of document.querySelectorAll(".mod")) {
+    key.textContent = isMac ? "⌘" : "Ctrl";
+}
 
 // Columns of these SQL types are numbers, aligned to the right.
 const NUMERIC_TYPES = new Set(["BIGINT", "DOUBLE"]);
@@ -64,6 +74,7 @@ function element(tag, className, text) {
 function showMessage(text, className = "results-message") {
     shown = null;
     resultViews.hidden = true;
+    telemetry.hidden = true;
     resultsNote.textContent = "";
     results.replaceChildren(element("p", className, text));
 }
@@ -330,6 +341,74 @@ function optimizerView(plan) {
     return view;
 }
 
+function ruleFirings(plan) {
+    return plan.rules.flatMap((phase) => phase.rules).reduce((sum, rule) => sum + rule.count, 0);
+}
+
+function tasksRun(plan) {
+    return plan.stages.reduce((sum, stage) => sum + (stage.ran ?? []).length, 0);
+}
+
+// The readouts over the results: the last answer's size, time and plan as big numbers, which
+// count up from zero when the answer arrives.
+const wholeNumber = (n) => Math.round(n).toLocaleString();
+
+function countUp(node, target, format) {
+    if (reducedMotion.matches || target === 0) {
+        node.textContent = format(target);
+        return;
+    }
+    const start = performance.now();
+    const step = (now) => {
+        const done = Math.min(1, (now - start) / 600);
+        node.textContent = format(target * (1 - (1 - done) ** 3));
+        if (done < 1) {
+            requestAnimationFrame(step);
+        }
+    };
+    requestAnimationFrame(step);
+}
+
+function readout(label, value, { format = wholeNumber, unit = "", text = null, warn = false } = {}) {
+    const cell = element("div", "telemetry-cell");
+    const shownValue = element("span", "telemetry-value");
+    const number = element("span");
+    shownValue.append(number);
+    if (text !== null) {
+        shownValue.classList.add("is-text");
+        number.textContent = text;
+    } else {
+        countUp(number, value, format);
+    }
+    if (unit) {
+        shownValue.append(element("span", "telemetry-unit", unit));
+    }
+    shownValue.classList.toggle("is-warn", warn);
+    cell.append(element("span", "telemetry-label", label), shownValue);
+    return cell;
+}
+
+function showTelemetry(reply) {
+    const plan = reply.plan;
+    const volcano = plan.planner.startsWith("Planner: Volcano");
+    const cells = [];
+    if (reply.kind === "rows") {
+        cells.push(readout("Rows", reply.row_count));
+    }
+    cells.push(readout("Time", reply.elapsed_ms, {
+        unit: "ms",
+        format: (ms) => (reply.elapsed_ms < 10 ? ms.toFixed(1) : wholeNumber(ms)),
+    }));
+    cells.push(readout("Stages", plan.stages.length));
+    if (reply.kind === "rows") {
+        cells.push(readout("Tasks", tasksRun(plan)));
+    }
+    cells.push(readout("Rule firings", ruleFirings(plan)));
+    cells.push(readout("Planner", 0, { text: volcano ? "Volcano" : "Fallback", warn: !volcano }));
+    telemetry.replaceChildren(...cells);
+    telemetry.hidden = false;
+}
+
 function renderView() {
     const view = chosenView[shown.kind];
     for (const button of resultViews.children) {
@@ -340,13 +419,11 @@ function renderView() {
         showTable(shown);
     } else if (view === "optimizer") {
         results.replaceChildren(optimizerView(shown.plan));
-        const firings = shown.plan.rules.flatMap((phase) => phase.rules).reduce((sum, rule) => sum + rule.count, 0);
-        resultsNote.textContent = `Logical plan rewrite · ${plural(firings, "rule firing")}`;
+        resultsNote.textContent = `Logical plan rewrite · ${plural(ruleFirings(shown.plan), "rule firing")}`;
     } else if (view === "stages") {
         results.replaceChildren(planTree(shown.plan));
         if (shown.kind === "rows") {
-            const tasks = shown.plan.stages.reduce((sum, stage) => sum + (stage.ran ?? []).length, 0);
-            resultsNote.textContent = `Executed plan · ${stages} · ${plural(tasks, "task")}`;
+            resultsNote.textContent = `Executed plan · ${stages} · ${plural(tasksRun(shown.plan), "task")}`;
         } else {
             resultsNote.textContent = `Distributed plan · ${stages}`;
         }
@@ -368,6 +445,7 @@ function showReply(reply) {
         return button;
     }));
     resultViews.hidden = false;
+    showTelemetry(reply);
     renderView();
 }
 
@@ -379,13 +457,18 @@ resultViews.addEventListener("click", (event) => {
     }
 });
 
-async function runQuery() {
-    const sql = editor.value.trim();
+// With `explain`, asks for the query's plan only (EXPLAIN), leaving the editor as it is.
+async function runQuery({ explain = false } = {}) {
+    let sql = editor.value.trim();
     if (sql === "" || runButton.disabled) {
         return;
     }
+    if (explain && !/^explain\b/i.test(sql)) {
+        sql = `EXPLAIN ${sql}`;
+    }
     const startedAt = Date.now();
     runButton.disabled = true;
+    explainButton.disabled = true;
     runLabel.textContent = "Running…";
     results.classList.add("is-stale");
     showStatus("running", "Running query…");
@@ -420,6 +503,7 @@ async function runQuery() {
     } finally {
         results.classList.remove("is-stale");
         runButton.disabled = false;
+        explainButton.disabled = false;
         runLabel.textContent = "Run";
         refreshCluster();
     }
@@ -617,6 +701,14 @@ function workerRow(worker, index) {
     return row;
 }
 
+// The block at the right end of the header: the workers' state at a glance, red when any
+// worker is down or the coordinator does not answer.
+function showHeaderLive(text, down) {
+    headerLiveText.textContent = text;
+    headerLive.classList.toggle("is-down", down);
+    headerLive.hidden = false;
+}
+
 let checkingCluster = false;
 
 async function refreshCluster() {
@@ -633,11 +725,13 @@ async function refreshCluster() {
         workerOrder = workers.map((worker) => worker.url);
         const up = workers.filter((worker) => worker.up && !worker.skipped).length;
         clusterNote.textContent = workers.length === 0 ? "" : `${up} of ${plural(workers.length, "worker")} up`;
+        showHeaderLive(`${up}/${workers.length} workers up`, up < workers.length);
         workerList.replaceChildren(...(workers.length === 0
             ? [element("li", "side-message", "The coordinator has no workers.")]
             : workers.map(workerRow)));
     } catch (error) {
         clusterNote.textContent = "";
+        showHeaderLive("Coordinator offline", true);
         workerList.replaceChildren(element("li", "side-message is-error", `Cannot reach the coordinator: ${error.message}`));
     } finally {
         checkingCluster = false;
@@ -836,13 +930,31 @@ setInterval(() => {
     }
 }, 30000);
 
-runButton.addEventListener("click", runQuery);
+runButton.addEventListener("click", () => runQuery());
+explainButton.addEventListener("click", () => runQuery({ explain: true }));
 schemaFilter.addEventListener("input", filterTables);
 
 editor.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
-        runQuery();
+        runQuery({ explain: event.shiftKey });
+    }
+});
+
+// The shortcut list: "?" anywhere but in a text field, or the "?" button. Escape, the Close
+// button or a click outside the list closes it.
+shortcutsButton.addEventListener("click", () => shortcutsDialog.showModal());
+document.getElementById("shortcuts-close").addEventListener("click", () => shortcutsDialog.close());
+shortcutsDialog.addEventListener("click", (event) => {
+    if (event.target === shortcutsDialog) {
+        shortcutsDialog.close();
+    }
+});
+document.addEventListener("keydown", (event) => {
+    const typing = event.target.closest("textarea, input, select, [contenteditable]");
+    if (event.key === "?" && !typing && !shortcutsDialog.open && !event.metaKey && !event.ctrlKey) {
+        event.preventDefault();
+        shortcutsDialog.showModal();
     }
 });
 

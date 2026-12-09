@@ -8,21 +8,28 @@
 </head>
 <body>
     <header class="app-header">
-        <a class="brand" href="/">
-            <!-- A small plan tree: one operator over two inputs. -->
-            <svg class="brand-logo" viewBox="0 0 26 26" aria-hidden="true">
-                <path d="M13 8 L6 18 M13 8 L20 18" stroke="currentColor" stroke-width="2" fill="none"/>
-                <circle cx="13" cy="6" r="4" fill="currentColor"/>
-                <circle cx="6" cy="20" r="3.5" fill="currentColor" opacity="0.65"/>
-                <circle cx="20" cy="20" r="3.5" fill="currentColor" opacity="0.65"/>
-            </svg>
+        <a class="brand" href="/" title="Front page">
+            <span class="brand-mark">
+                <!-- A small plan tree: one operator over two inputs. -->
+                <svg class="brand-logo" viewBox="0 0 26 26" aria-hidden="true">
+                    <path d="M13 8 L6 18 M13 8 L20 18" stroke="currentColor" stroke-width="2.4" fill="none"/>
+                    <circle cx="13" cy="6" r="4" fill="currentColor"/>
+                    <circle cx="6" cy="20" r="3.5" fill="currentColor"/>
+                    <circle cx="20" cy="20" r="3.5" fill="currentColor"/>
+                </svg>
+            </span>
             <span class="brand-name">Mini-Calcite</span>
         </a>
-        <span class="brand-tag">Distributed SQL engine</span>
-        <nav class="header-links">
-            <a href="https://arxiv.org/abs/1802.10233" target="_blank" rel="noopener">Calcite paper</a>
-            <a href="https://github.com/pawinpoa-pixel/GOMS_Mini_Calcite" target="_blank" rel="noopener">Source</a>
+        <span class="brand-tag">[ Query console ]</span>
+        <nav class="header-links" aria-label="Links">
+            <a href="/">Front page</a>
+            <a href="https://arxiv.org/abs/1802.10233" target="_blank" rel="noopener">Calcite paper <span class="ext" aria-hidden="true">[↗]</span></a>
+            <a href="https://github.com/pawinpoa-pixel/GOMS_Mini_Calcite" target="_blank" rel="noopener">Source <span class="ext" aria-hidden="true">[↗]</span></a>
         </nav>
+        <span id="header-live" class="header-live" hidden>
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="header-live-text"></span>
+        </span>
     </header>
 
     <main class="page">
@@ -52,7 +59,8 @@
 
         <div class="workspace">
             <section class="page-title">
-                <h1>Query Console</h1>
+                <p class="page-eyebrow">[ SQL → relational algebra → rules → Volcano → workers ]</p>
+                <h1>Query <span class="hl">console</span></h1>
                 <p>
                     Run SQL over the TPC-H tables. Mini-Calcite parses each query into relational
                     algebra, optimizes it with rewrite rules and a cost-based Volcano planner, and
@@ -80,7 +88,11 @@ ORDER BY suppliers DESC</textarea>
                         <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.5v9l7.5-4.5z" fill="currentColor"/></svg>
                         <span id="run-label">Run</span>
                     </button>
+                    <button id="explain" class="button-secondary" type="button"
+                            title="Show the query's plan without running it">Explain</button>
                     <kbd id="shortcut" class="shortcut"></kbd>
+                    <button id="shortcuts-button" class="shortcut-help" type="button"
+                            aria-haspopup="dialog" aria-controls="shortcuts" title="Keyboard shortcuts">?</button>
                     <div class="examples">
                         <button id="examples-button" class="button-secondary" type="button" hidden
                                 aria-haspopup="menu" aria-expanded="false" aria-controls="examples-menu">
@@ -99,6 +111,7 @@ ORDER BY suppliers DESC</textarea>
                     <span id="results-note" class="results-note"></span>
                     <div id="result-views" class="view-switch" role="group" aria-label="Result view" hidden></div>
                 </div>
+                <div id="telemetry" class="telemetry" aria-label="Last answer in numbers" hidden></div>
                 <div id="results" class="results-body">
                     <p class="results-message">Run a query to see its results here.</p>
                 </div>
@@ -114,6 +127,29 @@ ORDER BY suppliers DESC</textarea>
             </section>
         </div>
     </main>
+
+    <!-- The keyboard shortcuts, opened with "?" or the "?" button. "Mod" keys read ⌘ on a
+         Mac and Ctrl elsewhere. -->
+    <dialog id="shortcuts" class="shortcuts" aria-labelledby="shortcuts-title">
+        <div class="shortcuts-head">
+            <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+            <button id="shortcuts-close" class="history-clear" type="button">Close</button>
+        </div>
+        <dl class="shortcut-list">
+            <dt><kbd class="mod">⌘</kbd><kbd>Enter</kbd></dt>
+            <dd>Run the query</dd>
+            <dt><kbd class="mod">⌘</kbd><kbd>Shift</kbd><kbd>Enter</kbd></dt>
+            <dd>Explain the query: show its plan without running it</dd>
+            <dt><kbd class="mod">⌘</kbd><kbd>Z</kbd></dt>
+            <dd>Undo in the editor, also after inserting a column, an example or a past query</dd>
+            <dt><kbd>↑</kbd><kbd>↓</kbd></dt>
+            <dd>Move through the Examples menu</dd>
+            <dt><kbd>Esc</kbd></dt>
+            <dd>Close the Examples menu or this list</dd>
+            <dt><kbd>?</kbd></dt>
+            <dd>Show this list (outside the editor)</dd>
+        </dl>
+    </dialog>
 
     <script src="/app.js" defer></script>
 </body>
