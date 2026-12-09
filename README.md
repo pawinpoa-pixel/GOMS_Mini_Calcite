@@ -210,6 +210,13 @@ DuckDB v2.0.1 if it is missing (scale 0.1, or `TPCH_SCALE`), writes `deploy/.env
 starts the cluster. If the provider has its own firewall, open ports 80 and 443 there too.
 Running it again after a `git pull` rebuilds and restarts what changed.
 
+The build is the heavy part: it needs about 4 GB of disk, and each crate compiled at once
+can need over 1 GB of memory. So the script compiles one crate at a time per 2 GB of memory
+(`BUILD_JOBS`), makes the swap file 2 GB instead of 4 GB on a disk under 20 GB, and on such
+a disk deletes the build cache (about 3 GB) once the cluster is up, so each update compiles
+from scratch. A server with 2 GB of memory and a 20 GB disk is comfortable; with 1 GB and
+10 GB the build fits, but takes longer.
+
 By hand, the same steps are:
 
 ```sh

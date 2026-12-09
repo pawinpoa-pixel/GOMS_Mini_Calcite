@@ -11,6 +11,7 @@
 #   TPCH_SCALE     which data/sf<scale> directory to serve (default 0.1)
 #   MAX_QUERIES    queries allowed to run at once (default 4)
 #   TIME_LIMIT     seconds a query may run (default 30)
+#   BUILD_JOBS     crates compiled at once while building (default: one per CPU core)
 #   HTTP_PORT, HTTPS_PORT, COORDINATOR_PORT   host ports (default 80, 443 and 7000)
 name: mini-calcite-site
 
@@ -40,7 +41,10 @@ services:
 
   coordinator:
     <<: *service
-    build: .. # the only service that builds the shared image
+    build: # the only service that builds the shared image
+      context: ..
+      args:
+        BUILD_JOBS: ${BUILD_JOBS:-}
     command:
       - coordinator
       - --listen=0.0.0.0:7000

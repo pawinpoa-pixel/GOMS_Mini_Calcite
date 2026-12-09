@@ -6,12 +6,15 @@
 #   sudo deploy/setup.sh sql.example.com      # a domain whose DNS points at this server
 #   sudo deploy/setup.sh                      # or no domain: uses <ip>.sslip.io
 #
-# It installs Docker if needed, adds swap on small servers (compiling needs memory), opens
-# ports 80 and 443 if ufw is on, generates the TPC-H data with DuckDB if it is missing, and
-# starts deploy/compose.yml. Running it again is safe: after a `git pull`, it rebuilds and
-# restarts what changed.
+# It installs Docker if needed, adds swap on small servers and compiles fewer crates at once
+# there (compiling needs memory), opens ports 80 and 443 if ufw is on, generates the TPC-H
+# data with DuckDB if it is missing, and starts deploy/compose.yml. On a disk under 20 GB it
+# then deletes the build cache. Running it again is safe: after a `git pull`, it rebuilds
+# and restarts what changed.
 #
-# Environment: TPCH_SCALE (default 0.1) picks the data size.
+# Environment (pass it after sudo: sudo TPCH_SCALE=0.01 deploy/setup.sh):
+#   TPCH_SCALE   the data size (default 0.1)
+#   BUILD_JOBS   crates compiled at once (default: one per 2 GB of memory, at most one per core)
 set -euo pipefail
 
 SCALE="${TPCH_SCALE:-0.1}"
@@ -58,18 +61,47 @@ fi
 systemctl enable --now docker > /dev/null 2>&1 || true
 docker compose version
 
-step "Adding swap (if needed)"
+step "Memory for the build: swap and parallel jobs"
 MEMORY_MB="$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)"
-if [ "$MEMORY_MB" -lt 3500 ] && [ -z "$(swapon --show --noheadings)" ]; then
-    echo "only ${MEMORY_MB} MB of memory: adding a 4 GB swap file for the build"
-    [ -f /swapfile ] || fallocate -l 4G /swapfile
+DISK_MB="$(df -Pm / | awk 'NR == 2 { print $2 }')"
+# Servers with under 3.5 GB of memory get a swap file: 4 GB, or 2 GB on a disk under 20 GB,
+# which must also hold the build (about 4 GB).
+if [ "$DISK_MB" -lt 20000 ]; then SWAP_MB=2048; else SWAP_MB=4096; fi
+SWAP_FILE_MB=0
+[ -f /swapfile ] && SWAP_FILE_MB=$(($(stat -c %s /swapfile) / 1048576))
+OTHER_SWAP="$(swapon --show=NAME --noheadings | grep -vx /swapfile || true)"
+if [ "$MEMORY_MB" -ge 3500 ]; then
+    echo "no swap needed: ${MEMORY_MB} MB of memory"
+elif [ -n "$OTHER_SWAP" ]; then
+    echo "the server already has swap: $OTHER_SWAP"
+elif [ "$SWAP_FILE_MB" -eq "$SWAP_MB" ]; then
+    swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile
+    echo "already there: a $SWAP_MB MB /swapfile"
+else
+    # This also shrinks the 4 GB swap file that older versions made on small disks.
+    if [ "$SWAP_FILE_MB" -gt 0 ]; then
+        swapoff /swapfile 2> /dev/null || true
+        rm -f /swapfile
+    fi
+    FREE_MB="$(df -Pm / | awk 'NR == 2 { print $4 }')"
+    [ "$FREE_MB" -ge $((SWAP_MB + 4096)) ] || fail "only $FREE_MB MB of disk free, but the swap file ($SWAP_MB MB) and the build
+       (about 4 GB) need $((SWAP_MB + 4096)) MB. Free some space or use a larger disk."
+    echo "only ${MEMORY_MB} MB of memory: adding a $SWAP_MB MB swap file"
+    fallocate -l "${SWAP_MB}M" /swapfile
     chmod 600 /swapfile
     mkswap /swapfile > /dev/null
     swapon /swapfile
     grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
-else
-    echo "not needed (${MEMORY_MB} MB of memory, swap: $(swapon --show --noheadings | wc -l) device(s))"
 fi
+
+# Each crate compiled at once can need over 1 GB of memory, and running out makes the server
+# swap until it stops responding: one job per 2 GB of memory, at most one per CPU core.
+if [ -z "${BUILD_JOBS:-}" ]; then
+    BUILD_JOBS=$((MEMORY_MB / 2048))
+    [ "$BUILD_JOBS" -ge 1 ] || BUILD_JOBS=1
+    [ "$BUILD_JOBS" -le "$(nproc)" ] || BUILD_JOBS="$(nproc)"
+fi
+echo "the build compiles $BUILD_JOBS crate(s) at once (change it with: sudo BUILD_JOBS=n deploy/setup.sh)"
 
 step "Opening ports 80 and 443 (if ufw is on)"
 if command -v ufw > /dev/null && ufw status | grep -q 'Status: active'; then
@@ -102,9 +134,9 @@ fi
 step "Writing deploy/.env"
 ENV_FILE="$ROOT/deploy/.env"
 touch "$ENV_FILE"
-# Keep any other settings (MAX_QUERIES, TIME_LIMIT, ...) and replace these two.
-sed -i '/^DOMAIN=/d; /^TPCH_SCALE=/d' "$ENV_FILE"
-printf 'DOMAIN=%s\nTPCH_SCALE=%s\n' "$DOMAIN" "$SCALE" >> "$ENV_FILE"
+# Keep any other settings (MAX_QUERIES, TIME_LIMIT, ...) and replace these three.
+sed -i '/^DOMAIN=/d; /^TPCH_SCALE=/d; /^BUILD_JOBS=/d' "$ENV_FILE"
+printf 'DOMAIN=%s\nTPCH_SCALE=%s\nBUILD_JOBS=%s\n' "$DOMAIN" "$SCALE" "$BUILD_JOBS" >> "$ENV_FILE"
 cat "$ENV_FILE"
 
 # Files made by root here belong to whoever ran sudo, so they can edit them without it.
@@ -114,8 +146,18 @@ if [ -n "${SUDO_USER:-}" ]; then
 fi
 
 step "Building and starting the cluster (the first build takes several minutes)"
+FREE_MB="$(df -Pm /var/lib | awk 'NR == 2 { print $4 }')"
+[ "$FREE_MB" -ge 4096 ] || fail "only $FREE_MB MB of disk free, but the build needs about 4 GB.
+       Free some space or use a larger disk."
 "${COMPOSE[@]}" up -d --build --wait
 "${COMPOSE[@]}" ps
+
+# The Rust image and compiled code (about 3 GB) are only needed to build again.
+if [ "$DISK_MB" -lt 20000 ]; then
+    step "Freeing the build cache (the disk is under 20 GB)"
+    docker builder prune -af | tail -n 1
+    echo "the next update compiles everything again, so it takes as long as the first build"
+fi
 
 step "Waiting for the HTTPS certificate"
 for _ in $(seq 1 30); do
