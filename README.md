@@ -22,7 +22,7 @@ On the cluster, the cost-based planner also decides where rows move between work
 | `crates/cli` | Command-line client, local or through the coordinator |
 | `crates/bench` | Benchmark runner (see Benchmarks) |
 | `frontend` | Front page and web console (plain HTML, CSS and JavaScript), served by the coordinator |
-| `deploy` | Compose file, Caddy config and setup script for hosting (see Hosting the console) |
+| `deploy` | Compose file, Caddy config, and setup, stop, restart and reboot scripts for hosting (see Hosting the console) |
 | `tests` | TPC-H end-to-end tests and golden results |
 | `queries` | TPC-H test queries |
 | `scripts` | Test data generation and loading |
@@ -230,6 +230,18 @@ docker compose -f deploy/compose.yml kill worker-2     # the console keeps answe
 
 Then open `https://sql.example.com/`. `deploy/.env` (not committed) can also set
 `TPCH_SCALE`, `MAX_QUERIES` and `TIME_LIMIT`; the comments in `deploy/compose.yml` list them.
+
+Once it is set up, three scripts turn the site off and on. None of them compiles or touches
+the data, `deploy/.env` or Caddy's certificates:
+
+```sh
+sudo deploy/stop.sh       # remove the containers: the site is offline, also after a reboot
+sudo deploy/restart.sh    # start what is not running; if it runs, restart the coordinator and workers
+sudo deploy/reboot.sh     # remove every container and create them fresh (stop.sh, then restart.sh)
+```
+
+Stopping the site does not stop the provider's bill: a server is billed while it exists,
+even powered off.
 
 - Only Caddy is reachable from the network. The coordinator listens on the server's
   `127.0.0.1:7000`; the CLI speaks plain HTTP, so reach it through an SSH tunnel

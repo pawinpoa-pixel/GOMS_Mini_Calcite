@@ -172,8 +172,10 @@ Done. The site is up:
 Useful commands, from $ROOT:
     docker compose -f deploy/compose.yml logs caddy       certificate problems
     docker compose -f deploy/compose.yml kill worker-2    kill a worker live
+    sudo deploy/stop.sh                                   stop the site
+    sudo deploy/restart.sh                                start it again, or restart it
+    sudo deploy/reboot.sh                                 recreate every container
     git pull && $RERUN    update after a push
-    docker compose -f deploy/compose.yml down             stop (never add -v)
 
 A rented server bills until you delete it in the provider's dashboard.
 EOF
