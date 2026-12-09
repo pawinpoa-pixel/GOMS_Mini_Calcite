@@ -149,7 +149,11 @@ fn bucket_distribution(plan: &PhysicalPlan, stages: &[Stage]) -> Result<Distribu
     let unsupported = || CoordinatorError::Unsupported("unsafe bucketed stage".into());
     match plan {
         PhysicalPlan::StageInput { stage, .. } => Ok(stages[*stage].output.clone()),
-        PhysicalPlan::Filter { input, .. } => bucket_distribution(input, stages),
+        // Keeping some of a bucket's rows (a TopN or Limit before the rows are gathered)
+        // leaves them where they were.
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::TopN { input, .. }
+        | PhysicalPlan::Limit { input, .. } => bucket_distribution(input, stages),
         PhysicalPlan::Project { input, exprs, .. } => match bucket_distribution(input, stages)? {
             Distribution::Hash(keys) => {
                 let projected = keys

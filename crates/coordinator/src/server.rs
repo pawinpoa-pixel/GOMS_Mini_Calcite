@@ -4,17 +4,18 @@
 //! an `x-stages` header saying how many tasks each stage ran. For `EXPLAIN ...` it answers
 //! with the distributed plan as text.
 //!
-//! `GET /` serves the web frontend from the repository's `frontend/` folder, with its
-//! stylesheet and script. They are compiled into the binary, so the coordinator needs no
-//! files at run time. The page talks to `POST /api/query`, `GET /api/tables`,
-//! `GET /api/examples` and `GET /api/cluster` (see [`crate::console`]).
+//! `GET /` serves the front page and `GET /console` the query console, from the repository's
+//! `frontend/` folder, with their stylesheets and scripts. They are compiled into the binary,
+//! so the coordinator needs no files at run time. The console talks to `POST /api/query`,
+//! `GET /api/tables`, `GET /api/examples` and `GET /api/cluster` (see [`crate::console`]);
+//! the front page only reads `GET /api/cluster`.
 
 use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Json, State};
 use axum::http::{StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post};
 use common::task::ARROW_STREAM;
 use serde::{Deserialize, Serialize};
@@ -31,14 +32,20 @@ pub struct QueryRequest {
     pub sql: String,
 }
 
-/// The frontend's files.
-const INDEX_HTML: &str = include_str!("../../../frontend/index.html");
+/// The frontend's files: the front page, and the query console it links to.
+const HOME_HTML: &str = include_str!("../../../frontend/home.html");
+const HOME_CSS: &str = include_str!("../../../frontend/home.css");
+const HOME_JS: &str = include_str!("../../../frontend/home.js");
+const CONSOLE_HTML: &str = include_str!("../../../frontend/console.html");
 const STYLE_CSS: &str = include_str!("../../../frontend/style.css");
 const APP_JS: &str = include_str!("../../../frontend/app.js");
 
 pub fn router(coordinator: Arc<Coordinator>) -> Router {
     Router::new()
-        .route("/", get(|| async { Html(INDEX_HTML) }))
+        .route("/", frontend_file("text/html", HOME_HTML))
+        .route("/home.css", frontend_file("text/css", HOME_CSS))
+        .route("/home.js", frontend_file("text/javascript", HOME_JS))
+        .route("/console", frontend_file("text/html", CONSOLE_HTML))
         .route("/style.css", frontend_file("text/css", STYLE_CSS))
         .route("/app.js", frontend_file("text/javascript", APP_JS))
         .route("/api/query", post(console::query))
@@ -50,12 +57,20 @@ pub fn router(coordinator: Arc<Coordinator>) -> Router {
         .with_state(coordinator)
 }
 
+/// Serves one of the frontend's files. `no-cache` makes browsers check for a newer copy each
+/// time, so a rebuilt coordinator's page is never mixed with an old cached stylesheet.
 fn frontend_file<S: Clone + Send + Sync + 'static>(
     content_type: &'static str,
     body: &'static str,
 ) -> MethodRouter<S> {
     let content_type = format!("{content_type}; charset=utf-8");
-    get(move || async move { ([(header::CONTENT_TYPE, content_type)], body) })
+    get(move || async move {
+        let headers = [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-cache".to_string()),
+        ];
+        (headers, body)
+    })
 }
 
 /// The HTTP status for a failed query: the client's fault, a full cluster, or the server's
@@ -117,7 +132,10 @@ mod tests {
     async fn serves_the_frontend_files() {
         let base = serve().await;
         for (path, content_type, body) in [
-            ("/", "text/html", INDEX_HTML),
+            ("/", "text/html", HOME_HTML),
+            ("/home.css", "text/css", HOME_CSS),
+            ("/home.js", "text/javascript", HOME_JS),
+            ("/console", "text/html", CONSOLE_HTML),
             ("/style.css", "text/css", STYLE_CSS),
             ("/app.js", "text/javascript", APP_JS),
         ] {
@@ -125,6 +143,11 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK, "{path}");
             let served = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
             assert!(served.starts_with(content_type), "{path}: {served}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-cache",
+                "{path}"
+            );
             assert_eq!(response.text().await.unwrap(), body, "{path}");
         }
     }

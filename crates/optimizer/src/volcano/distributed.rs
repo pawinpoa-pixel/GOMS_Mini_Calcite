@@ -12,7 +12,8 @@
 //! - An aggregate runs on gathered rows, on rows already hashed by (some of) its group
 //!   columns, after a shuffle by its group columns, or as partial then final (AVG as a
 //!   partial SUM and COUNT, divided after the final step).
-//! - Sort, TopN and Limit need `Singleton`; so does the root.
+//! - Sort, TopN and Limit need `Singleton`; so does the root. A TopN or Limit over spread
+//!   rows may first keep each worker's own best rows, so only those are gathered.
 //! - A required collation is enforced with a Sort unless the plan already has it.
 //!
 //! Work on partitioned data is divided by the number of workers; work on gathered or
@@ -335,31 +336,19 @@ impl<F: Fn(&str) -> Result<u64>> Planner<'_, F> {
                 });
             }
             PhysicalPlan::TopN { input, keys, fetch } => {
-                let c =
-                    self.cheapest_enforced(&self.candidates(input)?, &Distribution::Singleton)?;
-                found.push(Candidate {
-                    plan: PhysicalPlan::TopN {
-                        input: Box::new(c.plan),
-                        keys: keys.clone(),
-                        fetch: *fetch,
-                    },
-                    distribution: Distribution::Singleton,
-                    rows: total.rows,
-                    cost: c.cost + own,
-                });
+                let top = |input| PhysicalPlan::TopN {
+                    input: Box::new(input),
+                    keys: keys.clone(),
+                    fetch: *fetch,
+                };
+                self.bounded(input, *fetch, total.rows, own, &mut found, top)?;
             }
             PhysicalPlan::Limit { input, fetch } => {
-                let c =
-                    self.cheapest_enforced(&self.candidates(input)?, &Distribution::Singleton)?;
-                found.push(Candidate {
-                    plan: PhysicalPlan::Limit {
-                        input: Box::new(c.plan),
-                        fetch: *fetch,
-                    },
-                    distribution: Distribution::Singleton,
-                    rows: total.rows,
-                    cost: c.cost + own,
-                });
+                let limit = |input| PhysicalPlan::Limit {
+                    input: Box::new(input),
+                    fetch: *fetch,
+                };
+                self.bounded(input, *fetch, total.rows, own, &mut found, limit)?;
             }
             PhysicalPlan::HashJoin { .. } => self.join(node, total.rows, own, &mut found)?,
             PhysicalPlan::HashAggregate { .. } => {
@@ -370,6 +359,53 @@ impl<F: Fn(&str) -> Result<u64>> Planner<'_, F> {
             }
         }
         Ok(found)
+    }
+
+    /// A TopN or Limit, built by `make` over an input. It needs all rows in one place, so
+    /// either everything is gathered first, or, when the input is spread over the workers,
+    /// each worker first keeps its own best `fetch` rows, and only those are gathered and cut
+    /// again. Both give the same rows: a row in the overall first `fetch` is also in its own
+    /// worker's first `fetch`. The cheaper plan wins; the second one sends far fewer rows.
+    fn bounded(
+        &self,
+        input: &PhysicalPlan,
+        fetch: usize,
+        out_rows: f64,
+        own: Cost,
+        found: &mut Vec<Candidate>,
+        make: impl Fn(PhysicalPlan) -> PhysicalPlan,
+    ) -> Result<()> {
+        let below = self.candidates(input)?;
+        let gathered = self.cheapest_enforced(&below, &Distribution::Singleton)?;
+        keep(
+            found,
+            Candidate {
+                plan: make(gathered.plan),
+                distribution: Distribution::Singleton,
+                rows: out_rows,
+                cost: gathered.cost + own,
+            },
+        );
+        for c in below.iter().filter(|c| partitioned(&c.distribution)) {
+            let kept = c.rows.min(fetch as f64 * self.workers);
+            let local = Candidate {
+                plan: make(c.plan.clone()),
+                distribution: c.distribution.clone(),
+                rows: kept,
+                cost: c.cost + self.spread(own, &c.distribution),
+            };
+            let gathered = self.enforce(&local, &Distribution::Singleton)?;
+            keep(
+                found,
+                Candidate {
+                    plan: make(gathered.plan),
+                    distribution: Distribution::Singleton,
+                    rows: out_rows,
+                    cost: gathered.cost + scale(own, kept / c.rows.max(1.0)),
+                },
+            );
+        }
+        Ok(())
     }
 
     fn join(
@@ -710,6 +746,24 @@ mod tests {
             large.plan
         );
         assert_eq!(large.plan.schema().unwrap(), logical.schema().unwrap());
+    }
+
+    #[test]
+    fn a_limit_keeps_each_workers_first_rows_before_gathering() {
+        let limited = plan_distributed(&scan("t").limit(10), &|_| Ok(1_000_000), 3).unwrap();
+        assert_eq!(
+            limited.plan.explain(),
+            "Limit(fetch=[10])\n  Exchange(distribution=[singleton])\n    Limit(fetch=[10])\n      \
+             Scan(table=[t], columns=[id, v])\n"
+        );
+        let keys = vec![SortKey::desc(1)];
+        let top = plan_distributed(&scan("t").sort(keys).limit(5), &|_| Ok(1_000_000), 3).unwrap();
+        let text = top.plan.explain();
+        assert_eq!(text.matches("TopN(").count(), 2, "{text}");
+        assert!(
+            text.find("Exchange").unwrap() > text.find("TopN(").unwrap(),
+            "{text}"
+        );
     }
 
     #[test]

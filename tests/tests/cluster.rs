@@ -571,6 +571,8 @@ async fn planner_chosen_exchanges_match_duckdb_on_three_workers() {
             QueryResult::Rows(..) => panic!("expected EXPLAIN text"),
         };
         eprintln!("{name}\n{explain}");
+        // The cost-based plan must be cut into stages as it is, not replaced by the fallback.
+        assert!(explain.starts_with("Planner: Volcano"), "{name}: {explain}");
         assert!(
             explain.contains("Exchange(distribution=[singleton])"),
             "{name}: {explain}"

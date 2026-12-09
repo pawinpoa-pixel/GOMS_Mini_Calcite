@@ -21,8 +21,8 @@ On the cluster, the cost-based planner also decides where rows move between work
 | `crates/worker` | Worker server: runs tasks and serves their output |
 | `crates/cli` | Command-line client, local or through the coordinator |
 | `crates/bench` | Benchmark runner (see Benchmarks) |
-| `frontend` | Web console (plain HTML, CSS and JavaScript), served by the coordinator |
-| `deploy` | Compose file and Caddy config for hosting the console (see Hosting the console) |
+| `frontend` | Front page and web console (plain HTML, CSS and JavaScript), served by the coordinator |
+| `deploy` | Compose file, Caddy config and setup script for hosting (see Hosting the console) |
 | `tests` | TPC-H end-to-end tests and golden results |
 | `queries` | TPC-H test queries |
 | `scripts` | Test data generation and loading |
@@ -113,7 +113,9 @@ The coordinator cuts the physical plan into stages at each Exchange and runs eve
 tasks on the workers, which exchange rows as Arrow IPC over HTTP. The Volcano planner
 (`optimizer::volcano::plan_distributed`) chooses where rows move by cost: it picks hash
 shuffle, broadcast or gather for each join, splits aggregates into partial and final, and
-adds no Exchange or Sort where the required distribution or collation already holds.
+adds no Exchange or Sort where the required distribution or collation already holds. For
+`LIMIT` and `ORDER BY ... LIMIT`, each worker first keeps its own first rows, so only those
+are gathered: `SELECT * FROM lineitem LIMIT 10` moves 30 rows instead of 600,572.
 Changing table sizes flips a join between broadcast and shuffle. If its plan cannot be cut
 into stages, the coordinator falls back to the older hand-written rewrite and logs why;
 `EXPLAIN` names the planner that made the plan. PostgreSQL scans are treated like any other
@@ -121,7 +123,9 @@ single-partition scan, with no separate convention converter.
 
 ### Web console
 
-The coordinator also serves a web console at <http://127.0.0.1:7000/>. It has a SQL editor
+The coordinator also serves a front page at <http://127.0.0.1:7000/> that explains the
+project (with the cluster's live status), and a web console at
+<http://127.0.0.1:7000/console>. The console has a SQL editor
 with line numbers and syntax colors, a table browser, an Examples menu of the TPC-H queries,
 and a Cluster card that shows each worker's health live (kill a worker and it turns red while
 queries keep working). A History card lists the queries run from your browser (kept in its
@@ -134,9 +138,9 @@ local storage), to open or run again. Each query's result is shown together with
   ran each task and how many rows it produced.
 - **Text**: the plan as `EXPLAIN` prints it.
 
-The page is compiled into the coordinator binary, so it needs no build step or separate
-server. It talks to the coordinator's JSON API (`POST /api/query`, `GET /api/tables`,
-`GET /api/examples`, `GET /api/cluster`).
+Both pages are compiled into the coordinator binary, so they need no build step or separate
+server, and load nothing from other sites. The console talks to the coordinator's JSON API
+(`POST /api/query`, `GET /api/tables`, `GET /api/examples`, `GET /api/cluster`).
 
 ### Worker failures
 
@@ -168,7 +172,7 @@ limit it hit. The workers are not blamed, so no worker is marked dead.
 ```sh
 scripts/gen_tpch.sh 0.01
 docker compose up -d --build --wait
-cargo cli --coordinator http://127.0.0.1:7000 -f queries/q3.sql   # or open http://127.0.0.1:7000/
+cargo cli --coordinator http://127.0.0.1:7000 -f queries/q3.sql   # or open http://127.0.0.1:7000/console
 docker kill mini-calcite-worker-2     # even mid-query; queries keep returning the same rows
 docker compose down
 ```
@@ -185,8 +189,24 @@ requests to that port get an empty `403 Forbidden` from AirPlay instead of an er
 
 `deploy/compose.yml` runs the same image on a public server, behind
 [Caddy](https://caddyserver.com), which gets and renews the site's HTTPS certificate by
-itself. The server needs Docker with Compose, a domain whose DNS points at it, and ports 80
-and 443 open. It needs no Rust or DuckDB: generate the data elsewhere and copy it over.
+itself. On a fresh Ubuntu or Debian server, `deploy/setup.sh` does everything in one
+command:
+
+```sh
+git clone https://github.com/pawinpoa-pixel/GOMS_Mini_Calcite.git mini-calcite
+cd mini-calcite
+sudo deploy/setup.sh sql.example.com     # a domain whose DNS points at the server
+sudo deploy/setup.sh                     # or none: uses the free <ip>.sslip.io name
+```
+
+It checks that the name points at the server (Let's Encrypt limits failed attempts),
+installs Docker if needed, adds swap on servers with less than about 3.5 GB of memory (the
+build compiles Rust), opens ports 80 and 443 if `ufw` is on, generates the TPC-H data with
+DuckDB v2.0.1 if it is missing (scale 0.1, or `TPCH_SCALE`), writes `deploy/.env` and
+starts the cluster. If the provider has its own firewall, open ports 80 and 443 there too.
+Running it again after a `git pull` rebuilds and restarts what changed.
+
+By hand, the same steps are:
 
 ```sh
 scripts/gen_tpch.sh 0.1                                # on your machine
@@ -199,7 +219,6 @@ docker compose -f deploy/compose.yml kill worker-2     # the console keeps answe
 
 Then open `https://sql.example.com/`. `deploy/.env` (not committed) can also set
 `TPCH_SCALE`, `MAX_QUERIES` and `TIME_LIMIT`; the comments in `deploy/compose.yml` list them.
-After a `git pull`, the same `up` command rebuilds and restarts what changed.
 
 - Only Caddy is reachable from the network. The coordinator listens on the server's
   `127.0.0.1:7000`; the CLI speaks plain HTTP, so reach it through an SSH tunnel
@@ -207,7 +226,6 @@ After a `git pull`, the same `up` command rebuilds and restarts what changed.
 - Caddy sends a strict `Content-Security-Policy` (the page loads only its own files) and
   refuses request bodies over 1 MB; the query limits above apply to every visitor.
 - The containers restart after a crash or reboot, and run with read-only file systems.
-- Compiling the image needs a few GB of memory; on a small server, add swap first.
 - To try it on one machine, use `DOMAIN=localhost`: Caddy then uses its own certificate,
   which the browser warns about.
 - Keep the `caddy-data` volume (`down` without `-v`), or Caddy asks Let's Encrypt for new

@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Mini-Calcite · A distributed SQL optimizer in Rust</title>
+    <meta name="description" content="Mini-Calcite parses SQL into relational algebra, optimizes it with rewrite rules and a cost-based Volcano planner, and runs it on a coordinator and three fault-tolerant workers.">
+    <link rel="stylesheet" href="/home.css">
+    <script src="/home.js" defer></script>
+</head>
+<body>
+    <a class="skip" href="#main">Skip to content</a>
+
+    <header class="topbar">
+        <a class="topbar-mark" href="/" aria-label="Mini-Calcite home">
+            <!-- The same small plan tree as the console's logo. -->
+            <svg viewBox="0 0 26 26" aria-hidden="true">
+                <path d="M13 8 L6 18 M13 8 L20 18" stroke="currentColor" stroke-width="2.4" fill="none"/>
+                <circle cx="13" cy="6" r="4" fill="currentColor"/>
+                <circle cx="6" cy="20" r="3.5" fill="currentColor"/>
+                <circle cx="20" cy="20" r="3.5" fill="currentColor"/>
+            </svg>
+        </a>
+        <nav class="topbar-nav" aria-label="Sections">
+            <a href="#pipeline">How it works</a>
+            <a href="#optimizer">Optimizer</a>
+            <a href="#cluster">Cluster</a>
+            <a href="https://arxiv.org/abs/1802.10233" target="_blank" rel="noopener">Paper <span class="ext" aria-hidden="true">[↗]</span></a>
+            <a href="https://github.com/pawinpoa-pixel/GOMS_Mini_Calcite" target="_blank" rel="noopener">Source <span class="ext" aria-hidden="true">[↗]</span></a>
+        </nav>
+        <a class="topbar-cta" href="/console">Open console</a>
+    </header>
+
+    <main id="main">
+        <!-- Hero: the pitch on the left, a vertical wordmark strip on the right. -->
+        <section class="hero">
+            <div class="hero-stage">
+                <div class="hero-grid" aria-hidden="true"></div>
+                <svg class="hero-plan" viewBox="0 0 640 460" aria-hidden="true">
+                    <!-- Q3's distributed plan, drawn as a HUD: rows flow up the dashed edges. -->
+                    <g class="plan-edges">
+                        <path class="edge" d="M320 92 V138"/>
+                        <path class="edge" d="M320 182 V228"/>
+                        <path class="edge" d="M320 272 L180 330"/>
+                        <path class="edge edge-hot" d="M320 272 L460 330"/>
+                        <path class="edge" d="M180 374 L110 412"/>
+                        <path class="edge" d="M180 374 L250 412"/>
+                    </g>
+                    <g class="plan-nodes">
+                        <rect class="node node-hot" x="250" y="50" width="140" height="42"/>
+                        <text class="node-label" x="320" y="76">TOP-N 10</text>
+                        <rect class="node" x="250" y="138" width="140" height="44"/>
+                        <text class="node-label" x="320" y="165">AGGREGATE</text>
+                        <rect class="node" x="250" y="228" width="140" height="44"/>
+                        <text class="node-label" x="320" y="255">HASH JOIN</text>
+                        <rect class="node" x="110" y="330" width="140" height="44"/>
+                        <text class="node-label" x="180" y="357">HASH JOIN</text>
+                        <rect class="node" x="390" y="330" width="140" height="44"/>
+                        <text class="node-label" x="460" y="357">SCAN LINEITEM</text>
+                        <rect class="node node-small" x="54" y="412" width="112" height="34"/>
+                        <text class="node-label node-label-small" x="110" y="434">CUSTOMER</text>
+                        <rect class="node node-small" x="194" y="412" width="112" height="34"/>
+                        <text class="node-label node-label-small" x="250" y="434">ORDERS</text>
+                    </g>
+                    <g class="plan-tags">
+                        <text x="404" y="74">[ STAGE 4 · SINGLETON ]</text>
+                        <text x="404" y="164">[ HASH SHUFFLE ]</text>
+                        <text x="404" y="254">[ BROADCAST ]</text>
+                        <text x="540" y="352">4 / 16 COLS</text>
+                        <text x="30" y="352">FILTER ↓</text>
+                    </g>
+                    <g class="plan-marks">
+                        <path d="M28 28 h18 M28 28 v18"/>
+                        <path d="M612 28 h-18 M612 28 v18"/>
+                        <path d="M28 432 v-18"/>
+                        <path d="M612 432 v-18 M612 432 h-18"/>
+                        <path class="cross" d="M560 120 h14 M567 113 v14"/>
+                        <path class="cross" d="M84 210 h14 M91 203 v14"/>
+                    </g>
+                </svg>
+            </div>
+
+            <div class="hero-copy">
+                <p class="eyebrow">[ Query optimizer // Distributed engine // Rust ]</p>
+                <h1>Same answer.<br>Twenty times<br><span class="hl">less work.</span></h1>
+                <p class="hero-text">
+                    Mini-Calcite turns SQL into relational algebra, rewrites it with rules,
+                    picks the cheapest physical plan with a Volcano-style cost model, and runs it
+                    on a coordinator and three fault-tolerant workers.
+                </p>
+                <div class="hero-actions">
+                    <a class="button button-primary" href="/console">Run a query <span aria-hidden="true">→</span></a>
+                    <a class="button button-ghost" href="#pipeline">How it works <span aria-hidden="true">↓</span></a>
+                </div>
+                <p class="live" id="live" hidden>
+                    <span class="live-dot" aria-hidden="true"></span>
+                    <span id="live-text">Cluster online</span>
+                </p>
+            </div>
+
+            <aside class="hero-strip" aria-hidden="true">
+                <span class="strip-plus">+</span>
+                <span class="strip-barcode"></span>
+                <span class="strip-meta">SIGMOD 2018 // BEGOLI ET AL. // REBUILT IN RUST</span>
+                <span class="strip-word">MINI-CALCITE</span>
+            </aside>
+        </section>
+
+        <!-- Four headline numbers, styled like dated news cards. -->
+        <section class="stats" aria-label="The project in numbers">
+            <article class="stat">
+                <div class="stat-art stat-art-rules" aria-hidden="true"></div>
+                <p class="stat-label">01 // Rewrite rules</p>
+                <h2 class="stat-title">19 rules in 3 phases</h2>
+            </article>
+            <article class="stat">
+                <div class="stat-art stat-art-speed" aria-hidden="true"></div>
+                <p class="stat-label">02 // TPC-H Q3, scale 0.1</p>
+                <h2 class="stat-title">190 ms → 10 ms</h2>
+            </article>
+            <article class="stat">
+                <div class="stat-art stat-art-stages" aria-hidden="true"></div>
+                <p class="stat-label">03 // On three workers</p>
+                <h2 class="stat-title">5 stages, 13 tasks</h2>
+            </article>
+            <article class="stat">
+                <div class="stat-art stat-art-tests" aria-hidden="true"></div>
+                <p class="stat-label">04 // Checked against DuckDB</p>
+                <h2 class="stat-title">249 tests</h2>
+            </article>
+        </section>
+
+        <!-- The big statement: where the idea comes from. -->
+        <section class="statement">
+            <p class="eyebrow">[ Based on the Apache Calcite paper, SIGMOD 2018 ]</p>
+            <h2 class="giant">The middle of a database, rebuilt in Rust</h2>
+            <div class="statement-cols">
+                <p>
+                    Apache Calcite parses and optimizes queries but stores no data. Hive, Flink
+                    and Druid plug their own storage and execution into it. Mini-Calcite rebuilds
+                    its core ideas small enough for two students to understand, and adds the part
+                    Calcite leaves out: running the plan across machines.
+                </p>
+                <ul class="ideas">
+                    <li><span>01</span>One relational algebra for every query</li>
+                    <li><span>02</span>Rules that rewrite plans into cheaper ones</li>
+                    <li><span>03</span>A cost-based Volcano planner</li>
+                    <li><span>04</span>Traits: sort order, distribution, engine</li>
+                    <li><span>05</span>Adapters for Parquet, CSV and PostgreSQL</li>
+                </ul>
+            </div>
+        </section>
+
+        <!-- The pipeline, one numbered block per step. -->
+        <section class="pipeline" id="pipeline">
+            <div class="section-head">
+                <p class="eyebrow">[ How a query runs ]</p>
+                <h2 class="big">From SQL to rows in five steps</h2>
+            </div>
+            <ol class="steps">
+                <li class="step">
+                    <span class="step-num">01</span>
+                    <h3>Parse</h3>
+                    <p>The SQL is parsed, checked against the catalog and turned into a tree of relational operators: Scan, Filter, Join, Aggregate.</p>
+                </li>
+                <li class="step">
+                    <span class="step-num">02</span>
+                    <h3>Rewrite</h3>
+                    <p>Rules that always help run until nothing changes: push filters down to their tables, drop unused columns, simplify expressions.</p>
+                </li>
+                <li class="step">
+                    <span class="step-num">03</span>
+                    <h3>Plan by cost</h3>
+                    <p>The Volcano planner weighs join order, build sides, and broadcast versus shuffle, and keeps the cheapest plan.</p>
+                </li>
+                <li class="step">
+                    <span class="step-num">04</span>
+                    <h3>Cut into stages</h3>
+                    <p>Every Exchange is a cut. Each stage becomes tasks, one per partition or hash bucket.</p>
+                </li>
+                <li class="step step-hot">
+                    <span class="step-num">05</span>
+                    <h3>Run on workers</h3>
+                    <p>Three workers run the tasks and fetch each other's outputs directly, as Arrow record batches.</p>
+                </li>
+            </ol>
+        </section>
+
+        <!-- Feature: the optimizer. -->
+        <section class="feature" id="optimizer">
+            <div class="feature-visual feature-visual-optimizer" aria-hidden="true">
+                <svg viewBox="0 0 520 360">
+                    <g class="mini-plan mini-before">
+                        <text class="mini-title" x="40" y="40">BEFORE</text>
+                        <rect x="40" y="62" width="160" height="34"/><text x="120" y="84">FILTER · 3 TESTS</text>
+                        <path d="M120 96 V124"/>
+                        <rect x="40" y="124" width="160" height="34"/><text x="120" y="146">JOIN</text>
+                        <path d="M120 158 L80 190 M120 158 L160 190"/>
+                        <rect x="30" y="190" width="100" height="34"/><text x="80" y="212">JOIN</text>
+                        <rect x="140" y="190" width="70" height="34"/><text x="175" y="212">16 COLS</text>
+                        <text class="mini-note" x="40" y="270">600,572 ROWS REACH IT</text>
+                    </g>
+                    <path class="mini-arrow" d="M240 160 H290 M278 148 L290 160 L278 172"/>
+                    <g class="mini-plan mini-after">
+                        <text class="mini-title" x="320" y="40">AFTER</text>
+                        <rect x="320" y="62" width="160" height="34"/><text x="400" y="84">JOIN</text>
+                        <path d="M400 96 L360 124 M400 96 L440 124"/>
+                        <rect x="310" y="124" width="100" height="34"/><text x="360" y="146">JOIN</text>
+                        <rect class="hot" x="420" y="124" width="80" height="34"/><text x="460" y="146">FILTER</text>
+                        <path d="M460 158 V190"/>
+                        <rect class="hot" x="420" y="190" width="80" height="34"/><text x="460" y="212">4 COLS</text>
+                        <text class="mini-note mini-note-hot" x="320" y="270">EACH FILTER ON ITS TABLE</text>
+                    </g>
+                </svg>
+            </div>
+            <div class="feature-card">
+                <p class="eyebrow eyebrow-dark">[ Two planners, one plan ]</p>
+                <h2>The optimizer</h2>
+                <p>
+                    A rule-based planner applies changes that are always an improvement, phase by
+                    phase. Then a Volcano planner stores the alternatives in a memo, estimates the
+                    cost of each, and keeps the cheapest.
+                </p>
+                <p>
+                    Traits describe where rows are and how they are sorted. When a parent needs a
+                    trait its input lacks, the planner adds an Exchange or a Sort and pays for it.
+                </p>
+                <a class="card-link" href="/console">See it in the Optimizer view <span aria-hidden="true">[↗]</span></a>
+            </div>
+        </section>
+
+        <!-- Feature: the cluster. -->
+        <section class="feature feature-flip" id="cluster">
+            <div class="feature-visual feature-visual-cluster" aria-hidden="true">
+                <svg viewBox="0 0 520 360">
+                    <rect class="coord" x="170" y="40" width="180" height="56"/>
+                    <text class="coord-label" x="260" y="74">COORDINATOR</text>
+                    <path class="link" d="M220 96 L90 220"/>
+                    <path class="link" d="M260 96 V220"/>
+                    <path class="link link-dead" d="M300 96 L430 220"/>
+                    <path class="peer" d="M140 250 H210"/>
+                    <path class="peer" d="M310 250 H380"/>
+                    <rect class="worker" x="40" y="220" width="100" height="60"/>
+                    <text class="worker-label" x="90" y="255">WORKER 1</text>
+                    <rect class="worker" x="210" y="220" width="100" height="60"/>
+                    <text class="worker-label" x="260" y="255">WORKER 2</text>
+                    <rect class="worker worker-dead" x="380" y="220" width="100" height="60"/>
+                    <text class="worker-label worker-label-dead" x="430" y="255">WORKER 3</text>
+                    <path class="kill" d="M410 200 L450 240 M450 200 L410 240"/>
+                    <text class="cluster-note" x="40" y="326">[ LOST TASKS RE-RUN · SAME 10 ROWS ]</text>
+                </svg>
+            </div>
+            <div class="feature-card">
+                <p class="eyebrow eyebrow-dark">[ Kill a worker. Same answer. ]</p>
+                <h2>The cluster</h2>
+                <p>
+                    The coordinator cuts the plan into stages at every Exchange and sends the tasks
+                    over HTTP. Workers keep their outputs in memory and fetch each other's directly.
+                </p>
+                <p>
+                    Tasks are deterministic, so when a worker dies the coordinator drops it and re-runs
+                    only the lost tasks. A dead worker costs a few milliseconds, never a wrong answer.
+                </p>
+                <a class="card-link" href="/console">Watch it in the Stages view <span aria-hidden="true">[↗]</span></a>
+            </div>
+        </section>
+
+        <!-- A moving band of the data sources and formats. -->
+        <div class="band" aria-hidden="true">
+            <div class="band-track">
+                <span>Parquet</span><span>CSV</span><span>PostgreSQL</span><span>Apache Arrow</span><span>TPC-H</span><span>Volcano</span><span>Exchange</span>
+                <span>Parquet</span><span>CSV</span><span>PostgreSQL</span><span>Apache Arrow</span><span>TPC-H</span><span>Volcano</span><span>Exchange</span>
+            </div>
+        </div>
+
+        <!-- Last call to action. -->
+        <section class="finale">
+            <p class="eyebrow eyebrow-dark">[ Five TPC-H queries ready to run ]</p>
+            <a class="finale-link" href="/console">
+                <span class="finale-word">Run a query</span>
+                <span class="finale-arrow" aria-hidden="true">→</span>
+            </a>
+            <p class="finale-text">The console shows each result with its plan: the rules that fired, the stages, and which worker ran every task.</p>
+        </section>
+    </main>
+
+    <footer class="footer">
+        <span>Mini-Calcite // Guts of Modern Systems, 2026</span>
+        <nav aria-label="Footer">
+            <a href="/console">Console</a>
+            <a href="https://arxiv.org/abs/1802.10233" target="_blank" rel="noopener">Calcite paper <span aria-hidden="true">[↗]</span></a>
+            <a href="https://github.com/pawinpoa-pixel/GOMS_Mini_Calcite" target="_blank" rel="noopener">Source <span aria-hidden="true">[↗]</span></a>
+        </nav>
+    </footer>
+</body>
+</html>
