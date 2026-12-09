@@ -31,7 +31,8 @@ On the cluster, the cost-based planner also decides where rows move between work
 
 - Rust (stable)
 - Bash and [DuckDB](https://duckdb.org) CLI, to generate TPC-H data and golden results
-- Docker with Compose, for PostgreSQL tests (not needed for the other tests)
+- Docker with Compose, for the PostgreSQL tests, the Docker cluster and hosting (not needed
+  for the other tests)
 
 ## Build and test
 
@@ -59,8 +60,9 @@ cargo test -p tpch-tests cluster -- --nocapture
 ```
 
 The golden tests compare local naive, rule-based and Volcano plans with DuckDB. The cluster
-tests exercise shuffle, broadcast and a hash-shuffled aggregate, and compare Q3 on three
-in-process workers with the SF 0.01 golden result. Check the output for `skipping`: a passing
+tests exercise shuffle, broadcast and a hash-shuffled aggregate, and compare Q3 and Q6 on
+three in-process workers with the SF 0.01 golden results, also after a worker dies
+mid-query. They also check the time limit and that a hung worker is given up on. Check the output for `skipping`: a passing
 test can mean its required data was not present. PostgreSQL tests require the separate setup
 below.
 
