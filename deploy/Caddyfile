@@ -1,0 +1,23 @@
+# The public entry point (see compose.yml). Caddy gets and renews the HTTPS certificate for
+# DOMAIN by itself, and redirects plain HTTP to HTTPS. With DOMAIN=localhost it uses its own
+# local certificate instead, for trying the setup on one machine.
+{$DOMAIN} {
+	encode zstd gzip
+
+	# A query is a few kilobytes of SQL; refuse anything far larger.
+	request_body {
+		max_size 1MB
+	}
+
+	header {
+		# The console loads only its own files and calls only its own API.
+		Content-Security-Policy "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# Queries stop after their time limit, so the default (unlimited) proxy timeouts are fine.
+	reverse_proxy coordinator:7000
+}

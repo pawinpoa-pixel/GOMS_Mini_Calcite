@@ -22,6 +22,7 @@ On the cluster, the cost-based planner also decides where rows move between work
 | `crates/cli` | Command-line client, local or through the coordinator |
 | `crates/bench` | Benchmark runner (see Benchmarks) |
 | `frontend` | Web console (plain HTML, CSS and JavaScript), served by the coordinator |
+| `deploy` | Compose file and Caddy config for hosting the console (see Hosting the console) |
 | `tests` | TPC-H end-to-end tests and golden results |
 | `queries` | TPC-H test queries |
 | `scripts` | Test data generation and loading |
@@ -177,6 +178,38 @@ for 10 seconds before the coordinator probes it again.
 The coordinator (port 7000) and PostgreSQL (port 5433) are published on `127.0.0.1` only.
 On macOS the AirPlay Receiver also listens on port 7000, so while no coordinator is running,
 requests to that port get an empty `403 Forbidden` from AirPlay instead of an error.
+
+### Hosting the console
+
+`deploy/compose.yml` runs the same image on a public server, behind
+[Caddy](https://caddyserver.com), which gets and renews the site's HTTPS certificate by
+itself. The server needs Docker with Compose, a domain whose DNS points at it, and ports 80
+and 443 open. It needs no Rust or DuckDB: generate the data elsewhere and copy it over.
+
+```sh
+scripts/gen_tpch.sh 0.1                                # on your machine
+rsync -a data/sf0.1 server:mini-calcite/data/          # mini-calcite is the clone on the server
+
+echo DOMAIN=sql.example.com > deploy/.env              # on the server, in the clone
+docker compose -f deploy/compose.yml up -d --build --wait
+docker compose -f deploy/compose.yml kill worker-2     # the console keeps answering
+```
+
+Then open `https://sql.example.com/`. `deploy/.env` (not committed) can also set
+`TPCH_SCALE`, `MAX_QUERIES` and `TIME_LIMIT`; the comments in `deploy/compose.yml` list them.
+After a `git pull`, the same `up` command rebuilds and restarts what changed.
+
+- Only Caddy is reachable from the network. The coordinator listens on the server's
+  `127.0.0.1:7000`; the CLI speaks plain HTTP, so reach it through an SSH tunnel
+  (`ssh -L 7000:127.0.0.1:7000 server`) with `--coordinator http://127.0.0.1:7000`.
+- Caddy sends a strict `Content-Security-Policy` (the page loads only its own files) and
+  refuses request bodies over 1 MB; the query limits above apply to every visitor.
+- The containers restart after a crash or reboot, and run with read-only file systems.
+- Compiling the image needs a few GB of memory; on a small server, add swap first.
+- To try it on one machine, use `DOMAIN=localhost`: Caddy then uses its own certificate,
+  which the browser warns about.
+- Keep the `caddy-data` volume (`down` without `-v`), or Caddy asks Let's Encrypt for new
+  certificates, which it allows only a few times a week.
 
 ## Benchmarks
 

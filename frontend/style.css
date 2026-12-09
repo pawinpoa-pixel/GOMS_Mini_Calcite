@@ -704,6 +704,8 @@ body {
 .results-body {
     max-height: 520px;
     overflow: auto;
+    /* Lets a plan's caption size itself to the visible width (100cqw). */
+    container-type: inline-size;
     transition: opacity 0.15s;
 }
 
@@ -836,8 +838,17 @@ body {
     font-weight: 600;
 }
 
-/* The plan: one dashed box per stage, holding its operators as cards joined by lines. */
+/* The plan: one dashed box per stage, holding its operators as cards joined by lines. A wide
+   plan starts scrolled to its middle; its caption stays in view at the left edge. */
+.plan-view {
+    width: max-content;
+    min-width: 100%;
+}
+
 .plan-caption {
+    position: sticky;
+    left: 0;
+    max-width: 100cqw;
     margin: 0;
     padding: 12px 16px 0;
     color: var(--muted);

@@ -1,0 +1,82 @@
+# The cluster on a public server: Caddy serves the web console over HTTPS and passes
+# requests to the coordinator. Only Caddy is reachable from the network; the coordinator is
+# published on the server's 127.0.0.1 for an SSH tunnel, and the workers not at all.
+#
+#   DOMAIN=sql.example.com docker compose -f deploy/compose.yml up -d --build --wait
+#   docker compose -f deploy/compose.yml kill worker-2      the demo still answers
+#   docker compose -f deploy/compose.yml down
+#
+# Settings, read from the environment or from deploy/.env:
+#   DOMAIN         the site's domain name, pointing at this server (required)
+#   TPCH_SCALE     which data/sf<scale> directory to serve (default 0.1)
+#   MAX_QUERIES    queries allowed to run at once (default 4)
+#   TIME_LIMIT     seconds a query may run (default 30)
+#   HTTP_PORT, HTTPS_PORT, COORDINATOR_PORT   host ports (default 80, 443 and 7000)
+name: mini-calcite-site
+
+x-service: &service
+  image: mini-calcite
+  pull_policy: never # built by the coordinator service below
+  restart: unless-stopped
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  volumes:
+    - ../data:/app/data:ro
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7001/health"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+
+x-worker: &worker
+  <<: *service
+  command: ["worker", "--listen", "0.0.0.0:7001", "--data", "/app/data/sf${TPCH_SCALE:-0.1}"]
+
+services:
+  worker-1: *worker
+  worker-2: *worker
+  worker-3: *worker
+
+  coordinator:
+    <<: *service
+    build: .. # the only service that builds the shared image
+    command:
+      - coordinator
+      - --listen=0.0.0.0:7000
+      - --data=/app/data/sf${TPCH_SCALE:-0.1}
+      - --workers=http://worker-1:7001,http://worker-2:7001,http://worker-3:7001
+      - --max-queries=${MAX_QUERIES:-4}
+      - --time-limit=${TIME_LIMIT:-30}
+    ports:
+      - "127.0.0.1:${COORDINATOR_PORT:-7000}:7000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      - worker-1
+      - worker-2
+      - worker-3
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN to the site's domain name}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp" # HTTP/3
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data # certificates; keep it, or Let's Encrypt limits new ones
+      - caddy-config:/config
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
+volumes:
+  caddy-data:
+  caddy-config:
